@@ -1976,12 +1976,17 @@ k_q4_moe_lnord_w13_shq8_m1_hip(
     const int8_t* __restrict__ sh_gu_wq, const __half* __restrict__ sh_gu_ws,
     const int32_t* __restrict__ sh_in_qx, const float* __restrict__ sh_in_xsc,
     int32_t* __restrict__ sh_act_qx, float* __restrict__ sh_act_xsc,
-    bool sh_gu_contiguous) {
+    bool sh_gu_contiguous,
+    const int8_t* __restrict__ sg_out_g, const int8_t* __restrict__ sg_out_u,
+    const int8_t* __restrict__ sg_in_w2, int8_t* __restrict__ qx_act,
+    float* __restrict__ alpha_act, uint32_t* __restrict__ d_slot_arr) {
   union alignas(16) Smem {
     uint16_t lut[4096];
     float sh_act[32];
+    float swiglu_u[512];
   };
   __shared__ Smem sm;
+  __shared__ int s_is_last;
 
   const int bid  = static_cast<int>(blockIdx.x);
   const int tid  = threadIdx.x;
@@ -2148,8 +2153,65 @@ k_q4_moe_lnord_w13_shq8_m1_hip(
     const int n1 = n0 + 8;
     const float* tau_e = w13_tau + static_cast<size_t>(e) * 1024;
     float* dst = out_gu + static_cast<size_t>(slot) * 1024;
-    dst[n0] = __fmul_rn(__fadd_rn(p0_lo, p0_hi), __ldg(tau_e + n0));
-    dst[n1] = __fmul_rn(__fadd_rn(p2_lo, p2_hi), __ldg(tau_e + n1));
+    const float v0 = __fmul_rn(__fadd_rn(p0_lo, p0_hi), __ldg(tau_e + n0));
+    const float v1 = __fmul_rn(__fadd_rn(p2_lo, p2_hi), __ldg(tau_e + n1));
+    if (d_slot_arr != nullptr) {
+      __hip_atomic_store(dst + n0, v0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(dst + n1, v1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      dst[n0] = v0;
+      dst[n1] = v1;
+    }
+  }
+  if (d_slot_arr == nullptr) return;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t prev = __hip_atomic_fetch_add(
+        reinterpret_cast<unsigned*>(d_slot_arr + slot), 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (prev == 7u) {
+      __hip_atomic_store(reinterpret_cast<unsigned*>(d_slot_arr + slot), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      s_is_last = 1;
+    } else {
+      s_is_last = 0;
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  // Per-slot zero-spin last-CTA 2-warp SwiGLU + W2 rot_in_a8 (0-ULP exact to k_q4_moe_lnord_swiglu_rot_2w!)
+  float v[16];
+  if (warp < 2) {
+    const int8_t* sg_out_p = (warp == 0) ? sg_out_g : sg_out_u;
+    const float* src = out_gu + static_cast<size_t>(slot) * 1024 + (warp * 512);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      v[i] = __hip_atomic_load(src + lane + 32 * i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    if (sg_out_p) {
+      lno_wfwht512(v);
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float sgo = static_cast<float>(q4_ldro_s8(sg_out_p + lane + 32 * i));
+        v[i] = __fmul_rn(__fmul_rn(v[i], LNO_K512), sgo);
+      }
+    }
+    if (warp == 1) {
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) sm.swiglu_u[lane + 32 * i] = v[i];
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = __fdiv_rn(v[i], __fadd_rn(1.0f, expf(-v[i])));
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float sgi = static_cast<float>(q4_ldro_s8(sg_in_w2 + lane + 32 * i));
+      v[i] = __fmul_rn(__fmul_rn(v[i], sm.swiglu_u[lane + 32 * i]), sgi);
+    }
+    lno_wa8_tail(v, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot);
   }
 }
 
@@ -3743,6 +3805,7 @@ void dispatch_lnord_fused_sh(
       if constexpr (K_SH == 0) {
         if (k_w13 == 8 && k_w2 == 8) {
           const bool fuse_sh_q8 = (hc != nullptr && hc->sh_gu_wq != nullptr && hc->sh_down_wq != nullptr);
+          const bool fuse_swiglu = (hc != nullptr && hc->arrived_hip != nullptr);
           const int g_m1 = fuse_sh_q8 ? 80 : 64;
           k_q4_moe_lnord_w13_shq8_m1_hip<<<g_m1, 256, 0, s>>>(
               W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
@@ -3753,9 +3816,13 @@ void dispatch_lnord_fused_sh(
               fuse_sh_q8 ? hc->sh_in_xsc : nullptr,
               fuse_sh_q8 ? hc->sh_act_qx : nullptr,
               fuse_sh_q8 ? hc->sh_act_xsc : nullptr,
-              fuse_sh_q8 ? hc->sh_gu_contiguous : false);
-          k_q4_moe_lnord_swiglu_rot_2w<false><<<N_SLOTS, 64, 0, s>>>(
-              ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
+              fuse_sh_q8 ? hc->sh_gu_contiguous : false,
+              W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act,
+              fuse_swiglu ? hc->arrived_hip : nullptr);
+          if (!fuse_swiglu) {
+            k_q4_moe_lnord_swiglu_rot_2w<false><<<N_SLOTS, 64, 0, s>>>(
+                ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
+          }
           k_q4_moe_lnord_w2_shq8_m1_hip<<<g_m1, 256, 0, s>>>(
               W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
               d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out,

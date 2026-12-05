@@ -70,6 +70,7 @@ struct Q4MoeLnordHcDesc {
   float*         sh_act_xsc       = nullptr;
   float*         sh_out_dst       = nullptr;
   bool           sh_gu_contiguous = false;
+  uint32_t*      arrived_hip      = nullptr;  // >= 8 zero-init uint32s: [0..7]=W13 per-slot counters
 #endif
 };
 

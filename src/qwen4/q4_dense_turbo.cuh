@@ -142,6 +142,14 @@ cudaError_t q4_dense_gemv_q8_pair_m1_hip(
     const Q4Q8WeightView& w0, const Q4Q8WeightView& w1,
     const int32_t* qx, const float* xsc,
     float* y0, float* y1, cudaStream_t stream);
+
+// 1-Kernel 64-CTA x 256-thr Fused M=1 Q8_32 HC_pre (HC_down + W_inj + split-phase barrier + HC_up + optional Q8 quant)
+cudaError_t q4_hc_pre_fused_q8_m1_hip(
+    Q4DenseTurboWorkspace& ws,
+    const Q4Q8WeightView& down, const uint16_t* w_inj_bf16_opt, const Q4Q8WeightView& up,
+    const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
+    float* x_out, __half* x_h_out, float* inj_out_opt,
+    int32_t* x_qx_out_opt, float* x_xsc_out_opt, cudaStream_t stream);
 #endif
 
 cudaError_t q4_dense_gemv_lnord(

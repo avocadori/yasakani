@@ -1114,6 +1114,17 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
                          Hn, Hn_h, x_out, x_h_out, inj_out, 1, /*single_kernel_m1=*/false, use_pdl, st_), "hc_pre_mxfp8_m1");
       return;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (down.dtype == DT_Q8_32 && up.dtype == DT_Q8_32 && Hn_qx != nullptr && Hn_xsc != nullptr &&
+        down.rows == 256 && down.cols == 8192 && up.rows == 8192 && up.cols == 256) {
+      ck(q4_hc_pre_fused_q8_m1_hip(dt_ws_, as_q8_view(down), w_inj_u16, as_q8_view(up),
+                                   Hn, Hn_qx, Hn_xsc, x_out, x_h_out, inj_out,
+                                   quant_x_q8 ? dt_ws_.d_qx_tmp : nullptr,
+                                   quant_x_q8 ? dt_ws_.d_xsc_tmp : nullptr, st_),
+         "hc_pre_fused_q8_m1_hip");
+      return;
+    }
+#endif
     launch_q4_hc_down_inj_act(down, inj_opt, Hn, Hn_h, Hn_qx, Hn_xsc,
                               d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, inj_out, 1, st_);
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1735,6 +1746,9 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
           mlp_hc.sh_g_unrot   = d_sh_g_;
           mlp_hc.ev_sh_ready  = overlap_sh_q8 ? ev_ple_done_ : nullptr;
 #if defined(__HIP_PLATFORM_AMD__)
+          if (T == 1 && dt_ws_.d_bar != nullptr) {
+            mlp_hc.arrived_hip = dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride + 8;
+          }
           if (fuse_hip_m1_sh_q8) {
             mlp_hc.sh_gu_wq         = static_cast<const int8_t*>(lw.sh_gu.data);
             mlp_hc.sh_gu_ws         = static_cast<const __half*>(lw.sh_gu.scale);
