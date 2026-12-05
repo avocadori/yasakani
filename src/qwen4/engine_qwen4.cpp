@@ -1659,7 +1659,16 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
             lw.sh_gu.sg_in == lw.moe_lnord.sg_in_w13 &&
             lw.sh_down.sg_in != nullptr;
         if (T <= 8 && !fuse_lnord_sh && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
-          if (!overlap_sh_q8) {
+#if defined(__HIP_PLATFORM_AMD__)
+          const bool fuse_hip_m1_sh_q8 =
+              (T == 1 && !overlap_sh_q8 && mlp_hc_q8_pre &&
+               lw.sh_gu.dtype == DT_Q8_32 && lw.sh_gu.rows == 1024 && lw.sh_gu.cols == 2048 &&
+               lw.sh_down.dtype == DT_Q8_32 && lw.sh_down.rows == 2048 && lw.sh_down.cols == 512 &&
+               lw.moe_lnord.effective_k_w13() == 8 && lw.moe_lnord.effective_k_w2() == 8);
+#else
+          const bool fuse_hip_m1_sh_q8 = false;
+#endif
+          if (!overlap_sh_q8 && !fuse_hip_m1_sh_q8) {
             run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin, false, mlp_hc_q8_pre);
             launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
             if (T == 1) {
@@ -1680,6 +1689,20 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
           mlp_hc.sh_out_unrot = d_sh_out_;
           mlp_hc.sh_g_unrot   = d_sh_g_;
           mlp_hc.ev_sh_ready  = overlap_sh_q8 ? ev_ple_done_ : nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+          if (fuse_hip_m1_sh_q8) {
+            mlp_hc.sh_gu_wq         = static_cast<const int8_t*>(lw.sh_gu.data);
+            mlp_hc.sh_gu_ws         = static_cast<const __half*>(lw.sh_gu.scale);
+            mlp_hc.sh_down_wq       = static_cast<const int8_t*>(lw.sh_down.data);
+            mlp_hc.sh_down_ws       = static_cast<const __half*>(lw.sh_down.scale);
+            mlp_hc.sh_in_qx         = dt_ws_.d_qx_tmp;
+            mlp_hc.sh_in_xsc        = dt_ws_.d_xsc_tmp;
+            mlp_hc.sh_act_qx        = reinterpret_cast<int32_t*>(d_sh_gu_);
+            mlp_hc.sh_act_xsc       = d_sh_gu_ + 256;
+            mlp_hc.sh_out_dst       = d_sh_out_;
+            mlp_hc.sh_gu_contiguous = lw.sh_gu_contiguous;
+          }
+#endif
           launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, &mlp_hc, nullptr,
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           mlp_hc_done = true;
