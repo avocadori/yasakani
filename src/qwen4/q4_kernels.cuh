@@ -81,7 +81,8 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
                                 const int8_t* sg_in_opt = nullptr, int8_t* d_qx_out = nullptr,
                                 float* d_al_out = nullptr,
                                 int32_t* d_gcount_opt = nullptr, int32_t* d_gexp_opt = nullptr,
-                                int32_t* d_goff_opt = nullptr, int32_t* d_gpairs_opt = nullptr);
+                                int32_t* d_goff_opt = nullptr, int32_t* d_gpairs_opt = nullptr,
+                                uint32_t* d_arrived_opt = nullptr);
 void launch_q4_moe_route_shgate(const float* router_logits, const float* x, const float* sh_gate_w,
                                 uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
                                 int T, int E, int K_top, int H, cudaStream_t s);

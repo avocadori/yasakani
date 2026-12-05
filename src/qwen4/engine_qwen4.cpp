@@ -1309,8 +1309,20 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
           lw.ple_key.sg_in == lw.ple_val.sg_in &&
           ((lw.ple_key.lnord_k == 6 || lw.ple_key.lnord_k == 8) ==
            (lw.ple_val.lnord_k == 6 || lw.ple_val.lnord_k == 8));
-      run_linear(lw.ple_key, d_ple_emb_, d_ple_emb_h_, d_ple_k_, T, use_pdl_lin, false);
-      run_linear(lw.ple_val, d_ple_emb_, d_ple_emb_h_, d_ple_v_, T, use_pdl_lin, ple_reuse);
+#if defined(__HIP_PLATFORM_AMD__)
+      if (T == 1 && lw.ple_key.dtype == DT_Q8_32 && lw.ple_val.dtype == DT_Q8_32 &&
+          lw.ple_key.cols == 2048 && lw.ple_val.cols == 2048) {
+        ck(q4_dense_quant_q8(d_ple_emb_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 2048, use_pdl_lin, st_), "quant_q8_ple");
+        ck(q4_dense_gemv_q8_pair_m1_hip(
+               as_q8_view(lw.ple_key), as_q8_view(lw.ple_val),
+               dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_ple_k_, d_ple_v_, st_),
+           "ple_kv_q8_m1");
+      } else
+#endif
+      {
+        run_linear(lw.ple_key, d_ple_emb_, d_ple_emb_h_, d_ple_k_, T, use_pdl_lin, false);
+        run_linear(lw.ple_val, d_ple_emb_, d_ple_emb_h_, d_ple_v_, T, use_pdl_lin, ple_reuse);
+      }
       launch_q4_ple_gate_conv(
           d_H_, d_ple_k_, d_ple_v_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
           lw.ple_conv1d, lw.ple_conv_st, d_ple_gv_, d_ple_gvn_, T, eps_, st_, /*write_state=*/!verify_m8);
@@ -1362,8 +1374,22 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         launch_q4_lnord_rot_out_gdn_ab(d_qkvz_, lw.gdn_qkvz.sg_out,
                                        static_cast<const uint16_t*>(lw.gdn_ab.data), d_x_, d_ab_, T, st_);
       } else {
-        run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin, false, attn_hc_q8_pre);
-        launch_q4_linear(lw.gdn_ab, d_x_, d_x_h_, d_ab_, T, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (T == 1 && lw.gdn_qkvz.dtype == DT_Q8_32 && lw.gdn_qkvz.cols == 2048 &&
+            lw.gdn_ab.dtype == DT_BF16 && lw.gdn_ab.rows == 64 && lw.gdn_ab.cols == 2048) {
+          if (!attn_hc_q8_pre) {
+            ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 2048, use_pdl_lin, st_), "quant_q8_gdn");
+          }
+          ck(q4_dense_gemv_q8_gdn_ab_m1_hip(
+                 as_q8_view(lw.gdn_qkvz), static_cast<const uint16_t*>(lw.gdn_ab.data),
+                 d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_qkvz_, d_ab_, st_),
+             "gdn_qkvz_ab_q8_m1");
+        } else
+#endif
+        {
+          run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin, false, attn_hc_q8_pre);
+          launch_q4_linear(lw.gdn_ab, d_x_, d_x_h_, d_ab_, T, st_);
+        }
       }
       if (pf_prof) g_pf_prof.mark_b(st_);
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_WY, st_);
@@ -1426,15 +1452,30 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
     } else {
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_QKV, st_);
       if (lw.qsa_split_qkv) {
-        const bool qsa_reuse =
-            is_lnord_dtype(lw.qsa_qkv.dtype) && is_lnord_dtype(lw.qsa_idx_qk.dtype) &&
-            lw.qsa_qkv.sg_in == lw.qsa_idx_qk.sg_in &&
-            ((lw.qsa_qkv.lnord_k == 6 || lw.qsa_qkv.lnord_k == 8) ==
-             (lw.qsa_idx_qk.lnord_k == 6 || lw.qsa_idx_qk.lnord_k == 8));
-        run_linear(lw.qsa_qkv, d_x_, d_x_h_, d_qsa_qkv_tmp_, T, use_pdl_lin, false, attn_hc_q8_pre);
-        run_linear(lw.qsa_idx_qk, d_x_, d_x_h_, d_qsa_idx_tmp_, T, use_pdl_lin, qsa_reuse,
-                   attn_hc_q8_pre && lw.qsa_idx_qk.cols == H_);
-        launch_q4_qsa_concat_qkv_idx(d_qsa_qkv_tmp_, d_qsa_idx_tmp_, d_qsa_in_, T, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (T == 1 && lw.qsa_qkv.dtype == DT_Q8_32 && lw.qsa_qkv.cols == 2048 &&
+            lw.qsa_idx_qk.dtype == DT_Q8_32 && lw.qsa_idx_qk.cols == 2048 &&
+            lw.qsa_qkv.rows == 9216 && lw.qsa_idx_qk.rows == 640) {
+          if (!attn_hc_q8_pre) {
+            ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 2048, use_pdl_lin, st_), "quant_q8_qsa");
+          }
+          ck(q4_dense_gemv_q8_pair_m1_hip(
+                 as_q8_view(lw.qsa_qkv), as_q8_view(lw.qsa_idx_qk),
+                 dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_qsa_in_, d_qsa_in_ + 9216, st_),
+             "qsa_qkv_idx_q8_m1");
+        } else
+#endif
+        {
+          const bool qsa_reuse =
+              is_lnord_dtype(lw.qsa_qkv.dtype) && is_lnord_dtype(lw.qsa_idx_qk.dtype) &&
+              lw.qsa_qkv.sg_in == lw.qsa_idx_qk.sg_in &&
+              ((lw.qsa_qkv.lnord_k == 6 || lw.qsa_qkv.lnord_k == 8) ==
+               (lw.qsa_idx_qk.lnord_k == 6 || lw.qsa_idx_qk.lnord_k == 8));
+          run_linear(lw.qsa_qkv, d_x_, d_x_h_, d_qsa_qkv_tmp_, T, use_pdl_lin, false, attn_hc_q8_pre);
+          run_linear(lw.qsa_idx_qk, d_x_, d_x_h_, d_qsa_idx_tmp_, T, use_pdl_lin, qsa_reuse,
+                     attn_hc_q8_pre && lw.qsa_idx_qk.cols == H_);
+          launch_q4_qsa_concat_qkv_idx(d_qsa_qkv_tmp_, d_qsa_idx_tmp_, d_qsa_in_, T, st_);
+        }
       } else {
         run_linear(lw.qsa_qkv_idx, d_x_, d_x_h_, d_qsa_in_, T, use_pdl_lin, false, attn_hc_q8_pre);
       }
@@ -1590,7 +1631,11 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
                                pre_grp ? moe_lnord_ws_.d_gcount : nullptr,
                                pre_grp ? moe_lnord_ws_.d_gexp : nullptr,
                                pre_grp ? moe_lnord_ws_.d_goff : nullptr,
-                               pre_grp ? moe_lnord_ws_.d_gpairs : nullptr);
+                               pre_grp ? moe_lnord_ws_.d_gpairs : nullptr
+#if defined(__HIP_PLATFORM_AMD__)
+                               , (T == 1) ? (dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride) : nullptr
+#endif
+                               );
     if (pf_prof) g_pf_prof.mark_b(st_);
     const bool overlap_sh_q8 =
         (lw.moe_is_lnord &&
@@ -2899,7 +2944,11 @@ void EngineQwen4::profile_verify_m8(int iters) {
                                pre_grp ? moe_lnord_ws_.d_gcount : nullptr,
                                pre_grp ? moe_lnord_ws_.d_gexp : nullptr,
                                pre_grp ? moe_lnord_ws_.d_goff : nullptr,
-                               pre_grp ? moe_lnord_ws_.d_gpairs : nullptr);
+                               pre_grp ? moe_lnord_ws_.d_gpairs : nullptr
+#if defined(__HIP_PLATFORM_AMD__)
+                               , (T == 1) ? (dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride) : nullptr
+#endif
+                               );
     if (p_gdn) mark_b();
     if (p_gdn) mark_a(C_L4_MOE_W13_W2);
     const bool overlap_sh_q8 =

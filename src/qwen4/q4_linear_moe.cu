@@ -766,6 +766,209 @@ __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
   }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// ---- 1-Kernel 64/65-CTA Zero-Spin Last-CTA M=1 Router + sh_gate + rot_in_a8 + Top-8 Route (0-ULP exact!) ----
+// CTAs 0..63: 256 thr (2 groups x 4 warps) each compute 4 BF16 router rows reusing x[2048] across 2 rows;
+//   last arriving CTA (atomicAdd==63) immediately runs 32-thr softmax + ballot top-8 in warp 0 (zero spin!).
+// CTA 64 (when has_sh || do_rot): warps 0..3 compute sh_gate, warps 4..7 compute LNORD H512 rot_in_a8 in parallel!
+__global__ void __launch_bounds__(256, 3) k_moe_router_route_m1_hip(
+    const uint16_t* __restrict__ W_router, const float* __restrict__ x,
+    const float* __restrict__ sh_gate_w, float* __restrict__ rlog,
+    uint32_t* __restrict__ eid, float* __restrict__ ew8, float* __restrict__ sh_g_out,
+    const int8_t* __restrict__ sg_in_opt, int8_t* __restrict__ qx_out, float* __restrict__ al_out,
+    uint32_t* __restrict__ d_arrived) {
+  __shared__ float s_red[4][4];
+  __shared__ int s_is_last;
+
+  const int bid  = static_cast<int>(blockIdx.x);
+  const int tid  = threadIdx.x;  // 0..255
+  const int warp = tid >> 5;     // 0..7
+  const int lane = tid & 31;     // 0..31
+  const float4* xp = reinterpret_cast<const float4*>(x);
+
+  if (bid == 64) {
+    if (tid < 128) {
+      if (sh_gate_w != nullptr && sh_g_out != nullptr) {
+        const float4* w4 = reinterpret_cast<const float4*>(sh_gate_w);
+        const float4 w0 = q4_ldro_f4(w4 + tid + 0);
+        const float4 w1 = q4_ldro_f4(w4 + tid + 128);
+        const float4 w2 = q4_ldro_f4(w4 + tid + 256);
+        const float4 w3 = q4_ldro_f4(w4 + tid + 384);
+        const float4 x0 = q4_ldca_f4(xp + tid + 0),   x1 = q4_ldca_f4(xp + tid + 128);
+        const float4 x2 = q4_ldca_f4(xp + tid + 256), x3 = q4_ldca_f4(xp + tid + 384);
+        float acc = x0.x * w0.x + x0.y * w0.y + x0.z * w0.z + x0.w * w0.w +
+                    x1.x * w1.x + x1.y * w1.y + x1.z * w1.z + x1.w * w1.w +
+                    x2.x * w2.x + x2.y * w2.y + x2.z * w2.z + x2.w * w2.w +
+                    x3.x * w3.x + x3.y * w3.y + x3.z * w3.z + x3.w * w3.w;
+        acc = q4_warp_sum(acc);
+        if (lane == 0) s_red[0][warp] = acc;
+      }
+    } else if (sg_in_opt != nullptr && qx_out != nullptr && al_out != nullptr) {
+      const int rwarp = warp - 4;  // 0..3
+      const uint32_t sg_mask = q4_load_sign16_mask(sg_in_opt + rwarp * 512, lane);
+      const float* x_blk = x + rwarp * 512;
+      float v[16];
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const int c = lane + 32 * i;
+        v[i] = q4_apply_sign_bit(q4_ldca_f32(x_blk + c), sg_mask, i);
+      }
+      #pragma unroll
+      for (int h = 1; h < 32; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const float q = __shfl_xor_sync(0xffffffffu, v[i], h);
+          v[i] = (lane & h) ? __fsub_rn(q, v[i]) : __fadd_rn(v[i], q);
+        }
+      }
+      #pragma unroll
+      for (int k = 1; k < 16; k <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          if (!(i & k)) {
+            const float a = v[i], b = v[i | k];
+            v[i]     = __fadd_rn(a, b);
+            v[i | k] = __fsub_rn(a, b);
+          }
+        }
+      }
+      unsigned mx = 0u;
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        v[i] = __half2float(__float2half_rn(__fmul_rn(v[i], 0.044194173824159216f)));
+        mx = max(mx, __float_as_uint(fabsf(v[i])));
+      }
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      const float al = __fdiv_rn(__uint_as_float(mx), 127.0f);
+      if (lane == 0) al_out[rwarp] = al;
+      int8_t* dst = qx_out + rwarp * 512;
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float r = (al > 0.0f) ? __fdiv_rn(v[i], al) : 0.0f;
+        int q = __float2int_rn(r);
+        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+        dst[lane + 32 * i] = static_cast<int8_t>(q);
+      }
+    }
+    __syncthreads();
+    if (tid == 0 && sh_gate_w != nullptr && sh_g_out != nullptr) {
+      const float gt = s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3];
+      sh_g_out[0] = 1.0f / (1.0f + expf(-gt));
+    }
+    return;
+  }
+
+  const int grp   = tid >> 7;   // 0..1
+  const int ltid  = tid & 127;  // 0..127
+  const int lwarp = ltid >> 5;  // 0..3
+  const int row0  = bid * 4 + grp;
+  const int row1  = bid * 4 + 2 + grp;
+
+  // Load cached x first (avoid FIFO vmcnt stall behind GDDR6 NT weight loads!), then issue both rows' NT weights.
+  const float4 x0 = q4_ldca_f4(xp + 2 * ltid);
+  const float4 x1 = q4_ldca_f4(xp + 2 * ltid + 1);
+  const float4 x2 = q4_ldca_f4(xp + 2 * (ltid + 128));
+  const float4 x3 = q4_ldca_f4(xp + 2 * (ltid + 128) + 1);
+
+  const uint4* wp0 = reinterpret_cast<const uint4*>(W_router + size_t(row0) * 2048);
+  const uint4* wp1 = reinterpret_cast<const uint4*>(W_router + size_t(row1) * 2048);
+  const uint4 w0a = q4_lm_nt_u4_hip(wp0 + ltid);
+  const uint4 w0b = q4_lm_nt_u4_hip(wp0 + ltid + 128);
+  const uint4 w1a = q4_lm_nt_u4_hip(wp1 + ltid);
+  const uint4 w1b = q4_lm_nt_u4_hip(wp1 + ltid + 128);
+
+  auto dot8 = [](uint4 wv, float4 a0, float4 a1) {
+    return __uint_as_float(wv.x << 16) * a0.x + __uint_as_float(wv.x & 0xFFFF0000u) * a0.y +
+           __uint_as_float(wv.y << 16) * a0.z + __uint_as_float(wv.y & 0xFFFF0000u) * a0.w +
+           __uint_as_float(wv.z << 16) * a1.x + __uint_as_float(wv.z & 0xFFFF0000u) * a1.y +
+           __uint_as_float(wv.w << 16) * a1.z + __uint_as_float(wv.w & 0xFFFF0000u) * a1.w;
+  };
+
+  const float acc0 = q4_warp_sum(dot8(w0a, x0, x1) + dot8(w0b, x2, x3));
+  const float acc1 = q4_warp_sum(dot8(w1a, x0, x1) + dot8(w1b, x2, x3));
+  if (lane == 0) {
+    s_red[grp][lwarp]     = acc0;
+    s_red[2 + grp][lwarp] = acc1;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const float val = s_red[r][0] + s_red[r][1] + s_red[r][2] + s_red[r][3];
+      __hip_atomic_store(rlog + bid * 4 + r, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __threadfence();
+    const uint32_t prev = __hip_atomic_fetch_add(
+        reinterpret_cast<unsigned*>(d_arrived), 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (prev == 63u) {
+      __hip_atomic_store(reinterpret_cast<unsigned*>(d_arrived), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      s_is_last = 1;
+    } else {
+      s_is_last = 0;
+    }
+  }
+  __syncthreads();
+
+  if (s_is_last && tid < 32) {
+    float p[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      p[i] = __hip_atomic_load(rlog + lane * 8 + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    float mx = fmaxf(fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3])),
+                     fmaxf(fmaxf(p[4], p[5]), fmaxf(p[6], p[7])));
+    mx = q4_warp_max(mx);
+
+    float sm = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      p[i] = expf(p[i] - mx);
+      sm += p[i];
+    }
+    const float inv_sm = 1.0f / q4_warp_sum(sm);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
+
+    uint32_t u[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] = __float_as_uint(p[i]) + 1u;
+    float wsum = 0.0f, my_v = 0.0f;
+    uint32_t my_i = 0u;
+    const int base_i = lane * 8;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      uint32_t bv = u[0];
+      int bi = base_i;
+      #pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        if (u[i] > bv) { bv = u[i]; bi = base_i + i; }
+      }
+      uint32_t wmax = bv;
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) wmax = max(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
+      const uint32_t mask = __ballot_sync(0xffffffffu, bv == wmax);
+      const int win_lane  = __ffs(static_cast<int>(mask)) - 1;
+      const int win_bi    = __shfl_sync(0xffffffffu, bi, win_lane);
+      if (lane == win_lane) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (win_bi == base_i + i) u[i] = 0u;
+        }
+      }
+      const float fval = __uint_as_float(wmax - 1u);
+      wsum += fval;
+      if (lane == k) { my_v = fval; my_i = uint32_t(win_bi); }
+    }
+    if (lane < 8) {
+      eid[lane] = my_i;
+      ew8[lane] = my_v / fmaxf(wsum, 1e-20f);
+    }
+  }
+}
+#endif
+
 // ---- Single-Read BF16 Tensor Core Router (T = 2..8, 8x Less Weight BW: 336 MB -> 42 MB/rnd!) ----
 // Uses hi+lo BF16 residual MMA on x_f32 (0 extra weight reads, ~15-bit mantissa -> 100% exact v0.6.4 parity!)
 // SK_CTA=4 (exact v0.6.4 FP32 reduction order!) + 4-SHFL butterfly W-transpose + 0 x-SHFL direct f2 loads!
@@ -5345,7 +5548,21 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
                                 int T, int E, int K_top, int H, cudaStream_t s,
                                 const int8_t* sg_in_opt, int8_t* d_qx_out, float* d_al_out,
                                 int32_t* d_gcount_opt, int32_t* d_gexp_opt,
-                                int32_t* d_goff_opt, int32_t* d_gpairs_opt) {
+                                int32_t* d_goff_opt, int32_t* d_gpairs_opt,
+                                uint32_t* d_arrived_opt) {
+#if defined(__HIP_PLATFORM_AMD__)
+  if (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 && T == 1 && d_arrived_opt != nullptr) {
+    const bool has_sh = (sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
+    const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr);
+    const int gx = (has_sh || do_rot) ? 65 : 64;
+    k_moe_router_route_m1_hip<<<dim3(gx), dim3(256), 0, s>>>(
+        static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf,
+        d_eid, d_ew8, d_sh_g_opt, sg_in_opt, d_qx_out, d_al_out, d_arrived_opt);
+    return;
+  }
+#else
+  (void)d_arrived_opt;
+#endif
   if (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 && T >= 2 && T <= 8) {
     const bool has_sh = (sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
     const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr);

@@ -1131,9 +1131,14 @@ k_dt_gemv_q8_m1(
 
 #if defined(__HIP_PLATFORM_AMD__)
 using dt_v4i_hip = int __attribute__((ext_vector_type(4)));
+using dt_v4u_ab_hip = unsigned int __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ int4 dt_nt_i4_hip(const int4* p) {
   const dt_v4i_hip v = __builtin_nontemporal_load(reinterpret_cast<const dt_v4i_hip*>(p));
   return make_int4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ uint4 dt_nt_u4_ab_hip(const uint4* p) {
+  const dt_v4u_ab_hip v = __builtin_nontemporal_load(reinterpret_cast<const dt_v4u_ab_hip*>(p));
+  return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
 __device__ __forceinline__ int dt_dp4_u4_hip(int4 wv, int4 xv) {
@@ -1162,6 +1167,144 @@ __global__ void __launch_bounds__(128, 8) k_dt_gemv_q8_m1_k2048_hip(
   const int rem_r  = N % gdim;
   const int r0     = bid * base_r + min(bid, rem_r);
   const int r_end  = r0 + base_r + (bid < rem_r ? 1 : 0);
+
+  const int4* X_i4 = reinterpret_cast<const int4*>(qx);
+  const int4 x0 = X_i4[(0  + b_lane) * 2 + h];
+  const int4 x1 = X_i4[(16 + b_lane) * 2 + h];
+  const int4 x2 = X_i4[(32 + b_lane) * 2 + h];
+  const int4 x3 = X_i4[(48 + b_lane) * 2 + h];
+  const float xs0 = xsc[0  + b_lane];
+  const float xs1 = xsc[16 + b_lane];
+  const float xs2 = xsc[32 + b_lane];
+  const float xs3 = xsc[48 + b_lane];
+
+  const int4* W_i4 = reinterpret_cast<const int4*>(Wq);
+  for (int r = r0 + warp; r < r_end; r += 4) {
+    const int4*   wp = W_i4 + static_cast<size_t>(r) * 128;
+    const __half* sp = Ws   + static_cast<size_t>(r) * 64;
+    const int4 w0 = dt_nt_i4_hip(wp + (0  + b_lane) * 2 + h);
+    const int4 w1 = dt_nt_i4_hip(wp + (16 + b_lane) * 2 + h);
+    const int4 w2 = dt_nt_i4_hip(wp + (32 + b_lane) * 2 + h);
+    const int4 w3 = dt_nt_i4_hip(wp + (48 + b_lane) * 2 + h);
+    const float s0 = __half2float(__ldg(sp + 0  + b_lane));
+    const float s1 = __half2float(__ldg(sp + 16 + b_lane));
+    const float s2 = __half2float(__ldg(sp + 32 + b_lane));
+    const float s3 = __half2float(__ldg(sp + 48 + b_lane));
+
+    float acc = static_cast<float>(dt_dp4_u4_hip(w0, x0)) * (s0 * xs0);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w1, x1)), s1 * xs1, acc);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w2, x2)), s2 * xs2, acc);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w3, x3)), s3 * xs3, acc);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    if (lane == 0) Y[r] = acc;
+  }
+}
+
+// Fused M=1 Q8_32 K=2048 GEMV (gdn.qkvz) + BF16 [64, 2048] GEMV (gdn.ab) in 1 launch (0-ULP exact!)
+__global__ void __launch_bounds__(128, 8) k_dt_gemv_q8_m1_k2048_ab_hip(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const uint16_t* __restrict__ W_ab, const float* __restrict__ x_f32,
+    const int32_t* __restrict__ qx, const float* __restrict__ xsc,
+    float* __restrict__ Y_qkvz, float* __restrict__ Y_ab, int N) {
+  __shared__ float s_ab_red[4];
+  const int tid    = threadIdx.x;
+  const int bid    = static_cast<int>(blockIdx.x);
+  const int gdim   = static_cast<int>(gridDim.x);
+  const int warp   = tid >> 5;
+  const int lane   = tid & 31;
+
+  if (bid < 64) {
+    const float4* xp = reinterpret_cast<const float4*>(x_f32);
+    const float4 xa0 = dt_ldca_f4(xp + 2 * tid);
+    const float4 xa1 = dt_ldca_f4(xp + 2 * tid + 1);
+    const float4 xb0 = dt_ldca_f4(xp + 2 * (tid + 128));
+    const float4 xb1 = dt_ldca_f4(xp + 2 * (tid + 128) + 1);
+    const uint4* wp  = reinterpret_cast<const uint4*>(W_ab + static_cast<size_t>(bid) * 2048);
+    const uint4 w0   = dt_nt_u4_ab_hip(wp + tid);
+    const uint4 w1   = dt_nt_u4_ab_hip(wp + tid + 128);
+    auto dot8 = [](uint4 wv, float4 a0, float4 a1) {
+      return __uint_as_float(wv.x << 16) * a0.x + __uint_as_float(wv.x & 0xFFFF0000u) * a0.y +
+             __uint_as_float(wv.y << 16) * a0.z + __uint_as_float(wv.y & 0xFFFF0000u) * a0.w +
+             __uint_as_float(wv.z << 16) * a1.x + __uint_as_float(wv.z & 0xFFFF0000u) * a1.y +
+             __uint_as_float(wv.w << 16) * a1.z + __uint_as_float(wv.w & 0xFFFF0000u) * a1.w;
+    };
+    float acc = dt_warp_sum(dot8(w0, xa0, xa1) + dot8(w1, xb0, xb1));
+    if (lane == 0) s_ab_red[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+      Y_ab[bid] = s_ab_red[0] + s_ab_red[1] + s_ab_red[2] + s_ab_red[3];
+    }
+  }
+
+  const int b_lane = lane >> 1;  // 0..15
+  const int h      = lane & 1;   // 0..1
+  const int base_r = N / gdim;
+  const int rem_r  = N % gdim;
+  const int r0     = bid * base_r + min(bid, rem_r);
+  const int r_end  = r0 + base_r + (bid < rem_r ? 1 : 0);
+
+  const int4* X_i4 = reinterpret_cast<const int4*>(qx);
+  const int4 x0 = X_i4[(0  + b_lane) * 2 + h];
+  const int4 x1 = X_i4[(16 + b_lane) * 2 + h];
+  const int4 x2 = X_i4[(32 + b_lane) * 2 + h];
+  const int4 x3 = X_i4[(48 + b_lane) * 2 + h];
+  const float xs0 = xsc[0  + b_lane];
+  const float xs1 = xsc[16 + b_lane];
+  const float xs2 = xsc[32 + b_lane];
+  const float xs3 = xsc[48 + b_lane];
+
+  const int4* W_i4 = reinterpret_cast<const int4*>(Wq);
+  for (int r = r0 + warp; r < r_end; r += 4) {
+    const int4*   wp = W_i4 + static_cast<size_t>(r) * 128;
+    const __half* sp = Ws   + static_cast<size_t>(r) * 64;
+    const int4 w0 = dt_nt_i4_hip(wp + (0  + b_lane) * 2 + h);
+    const int4 w1 = dt_nt_i4_hip(wp + (16 + b_lane) * 2 + h);
+    const int4 w2 = dt_nt_i4_hip(wp + (32 + b_lane) * 2 + h);
+    const int4 w3 = dt_nt_i4_hip(wp + (48 + b_lane) * 2 + h);
+    const float s0 = __half2float(__ldg(sp + 0  + b_lane));
+    const float s1 = __half2float(__ldg(sp + 16 + b_lane));
+    const float s2 = __half2float(__ldg(sp + 32 + b_lane));
+    const float s3 = __half2float(__ldg(sp + 48 + b_lane));
+
+    float acc = static_cast<float>(dt_dp4_u4_hip(w0, x0)) * (s0 * xs0);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w1, x1)), s1 * xs1, acc);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w2, x2)), s2 * xs2, acc);
+    acc = fmaf(static_cast<float>(dt_dp4_u4_hip(w3, x3)), s3 * xs3, acc);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    if (lane == 0) Y_qkvz[r] = acc;
+  }
+}
+
+// Fused M=1 dual Q8_32 K=2048 GEMV sharing (qx, xsc): CTAs [0..ctas0) -> W0/Y0, [ctas0..gdim) -> W1/Y1 (0-ULP exact!)
+__global__ void __launch_bounds__(128, 8) k_dt_gemv_q8_m1_k2048_pair_hip(
+    const int8_t* __restrict__ Wq0, const __half* __restrict__ Ws0, float* __restrict__ Y0, int N0,
+    const int8_t* __restrict__ Wq1, const __half* __restrict__ Ws1, float* __restrict__ Y1, int N1,
+    const int32_t* __restrict__ qx, const float* __restrict__ xsc, int ctas0) {
+  const int bid    = static_cast<int>(blockIdx.x);
+  const int gdim   = static_cast<int>(gridDim.x);
+  const int warp   = threadIdx.x >> 5;
+  const int lane   = threadIdx.x & 31;
+  const int b_lane = lane >> 1;  // 0..15
+  const int h      = lane & 1;   // 0..1
+
+  const bool is1    = (bid >= ctas0);
+  const int8_t* Wq  = is1 ? Wq1 : Wq0;
+  const __half* Ws  = is1 ? Ws1 : Ws0;
+  float*        Y   = is1 ? Y1  : Y0;
+  const int     N   = is1 ? N1  : N0;
+  const int lbid    = is1 ? (bid - ctas0) : bid;
+  const int lgdim   = is1 ? (gdim - ctas0) : ctas0;
+
+  const int base_r = N / lgdim;
+  const int rem_r  = N % lgdim;
+  const int r0     = lbid * base_r + min(lbid, rem_r);
+  const int r_end  = r0 + base_r + (lbid < rem_r ? 1 : 0);
 
   const int4* X_i4 = reinterpret_cast<const int4*>(qx);
   const int4 x0 = X_i4[(0  + b_lane) * 2 + h];
@@ -5754,6 +5897,30 @@ cudaError_t q4_dense_gemv_q8(
   }
   return cudaErrorInvalidValue;
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+cudaError_t q4_dense_gemv_q8_gdn_ab_m1_hip(
+    const Q4Q8WeightView& w_qkvz, const uint16_t* w_ab_bf16,
+    const float* x_f32, const int32_t* qx, const float* xsc,
+    float* y_qkvz, float* y_ab, cudaStream_t stream) {
+  if (w_qkvz.K != 2048 || !w_ab_bf16) return cudaErrorInvalidValue;
+  k_dt_gemv_q8_m1_k2048_ab_hip<<<dim3(256), dim3(128), 0, stream>>>(
+      w_qkvz.wq, w_qkvz.ws, w_ab_bf16, x_f32, qx, xsc, y_qkvz, y_ab, w_qkvz.N);
+  return cudaGetLastError();
+}
+
+cudaError_t q4_dense_gemv_q8_pair_m1_hip(
+    const Q4Q8WeightView& w0, const Q4Q8WeightView& w1,
+    const int32_t* qx, const float* xsc,
+    float* y0, float* y1, cudaStream_t stream) {
+  if (w0.K != 2048 || w1.K != 2048 || w0.N <= 0 || w1.N <= 0) return cudaErrorInvalidValue;
+  const int n_tot = w0.N + w1.N;
+  const int ctas0 = std::max(1, std::min(255, (256 * w0.N + n_tot / 2) / n_tot));
+  k_dt_gemv_q8_m1_k2048_pair_hip<<<dim3(256), dim3(128), 0, stream>>>(
+      w0.wq, w0.ws, y0, w0.N, w1.wq, w1.ws, y1, w1.N, qx, xsc, ctas0);
+  return cudaGetLastError();
+}
+#endif
 
 cudaError_t q4_dense_gemv_lnord_ext(
     const Q4LnordDenseWeightView& w,
