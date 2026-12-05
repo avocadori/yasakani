@@ -1430,7 +1430,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
 
 template <bool UsePreDec>
 #if defined(__HIP_PLATFORM_AMD__)
-__global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
+__global__ void __launch_bounds__(256, 2) k_qsa_attn_prefill_tc(
     const float* __restrict__ q, const float* __restrict__ gate,
     const uint16_t* __restrict__ k_bf16, const uint16_t* __restrict__ v_bf16,
     Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
@@ -1442,7 +1442,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
     float    out[8][256];  // Epilogue 8 Q heads x 256 f32 (8 KiB)
   } sm;
   __shared__ __align__(16) uint32_t s_q[8][132];
-  __shared__ float    s_scores[2][8][33];
+  __shared__ float    s_scores[4][8][33];
   __shared__ __align__(16) uint32_t s_p[8][20];
   __shared__ int32_t  s_kp[32];
   __shared__ float    s_m[8];
@@ -1452,7 +1452,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
   const int kvh  = static_cast<int>(blockIdx.x);  // 0..1
   const int t    = static_cast<int>(blockIdx.y);  // 0..T-1
   const int tid  = threadIdx.x;
-  const int warp = tid >> 5;   // 0..3
+  const int warp = tid >> 5;   // 0..7
   const int lane = tid & 31;   // 0..31
   const int r    = lane & 15;  // 0..15 (WMMA A row / B col / D col)
   const int h    = lane >> 4;  // 0..1  (WMMA k-half / D row-half)
@@ -1469,7 +1469,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
   // Stage all 8 Q heads (2048 floats -> 1024 f16x2 pairs via 1-inst v_cvt_pk_f16_f32!) into s_q[8][132]
   const float* q_base = q + (size_t(t) * 16 + kvh * 8) * 256;
   #pragma unroll
-  for (int i = tid; i < 8 * 64; i += 128) {
+  for (int i = tid; i < 8 * 64; i += 256) {
     const int qh_l = i >> 6;
     const int q4i  = i & 63;
     const float4 fv = q4_ldca_f4(reinterpret_cast<const float4*>(q_base + qh_l * 256) + q4i);
@@ -1483,9 +1483,9 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
   const size_t kv_base = size_t(kvh) * kv_stride;
   const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
 
-  yskn_hip::wmma_v8f accO[4];
+  yskn_hip::wmma_v8f accO[2];
   #pragma unroll
-  for (int dt = 0; dt < 4; ++dt) accO[dt] = yskn_hip::wmma_f_zero();
+  for (int dt = 0; dt < 2; ++dt) accO[dt] = yskn_hip::wmma_f_zero();
 
   auto fetch_kv_u4 = [&](int kp, bool is_v) -> uint4 {
     if constexpr (UsePreDec) {
@@ -1522,23 +1522,23 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
     __syncthreads();
 
     #pragma unroll 1
-    for (int s = 0; s < 8; ++s) {
-      const int kvi = warp * 8 + s;
+    for (int s = 0; s < 4; ++s) {
+      const int kvi = warp * 4 + s;
       const int kp  = s_kp[kvi];
       reinterpret_cast<uint4*>(sm.k[kvi])[lane] =
           (kp >= 0) ? fetch_kv_u4(kp, false) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 
-    // 2. QK^T via native gfx12 10-bit FP16 WMMA 16x16x16 (A = s_q[0..7], B = sm.k[kv0..kv0+15], ds_read_b128!)
+    // 2. QK^T via 8 warps = 2 KV-halves x 4 K-quarters (native gfx12 FP16 WMMA 16x16x16!)
     {
-      const int kv0    = (warp >> 1) * 16;
-      const int k_half = warp & 1;
+      const int kv0 = (warp >> 2) * 16;
+      const int k_q = warp & 3;
       yskn_hip::wmma_v8f acc = yskn_hip::wmma_f_zero();
-      const uint32_t* q_row = s_q[r & 7] + k_half * 64 + h * 4;
-      const uint32_t* k_row = sm.k[kv0 + r] + k_half * 64 + h * 4;
+      const uint32_t* q_row = s_q[r & 7] + k_q * 32 + h * 4;
+      const uint32_t* k_row = sm.k[kv0 + r] + k_q * 32 + h * 4;
       #pragma unroll
-      for (int kk = 0; kk < 8; ++kk) {
+      for (int kk = 0; kk < 4; ++kk) {
         const uint4 a = *reinterpret_cast<const uint4*>(q_row + kk * 8);
         const uint4 b = *reinterpret_cast<const uint4*>(k_row + kk * 8);
         yskn_hip::wmma_16<true>(acc, a, b);
@@ -1546,18 +1546,20 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
       if (h == 0) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          s_scores[k_half][i][kv0 + r] = acc[i];
+          s_scores[k_q][i][kv0 + r] = acc[i];
         }
       }
     }
     __syncthreads();
 
-    // 3. Online Softmax over all 32 KV tokens (10-bit FP16 P in s_p!)
+    // 3. Online Softmax over all 32 KV tokens (8 warps = 1 warp per Q head!)
     const bool kv_valid = (s_kp[lane] >= 0);
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-      const int qh_l = warp * 2 + p;
-      const float sc = kv_valid ? ((s_scores[0][qh_l][lane] + s_scores[1][qh_l][lane]) * 0.0625f) : -1e30f;
+    {
+      const int qh_l = warp;
+      const float sc = kv_valid
+          ? (((s_scores[0][qh_l][lane] + s_scores[1][qh_l][lane]) +
+              (s_scores[2][qh_l][lane] + s_scores[3][qh_l][lane])) * 0.0625f)
+          : -1e30f;
       const float bmax = q4_warp_max(sc);
       const float m_old = s_m[qh_l];
       float m_new = m_old;
@@ -1580,16 +1582,16 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
       }
     }
 
-    // 4. Load/Decode V[32][256] packed as f16x2 into XOR-swizzled sm.vt[256][17]
+    // 4. Load/Decode V[32][256] packed as f16x2 into XOR-swizzled sm.vt[256][17] (8 warps x 2 pairs!)
     const int d_base = lane * 8;
     #pragma unroll 1
-    for (int sp = 0; sp < 4; ++sp) {
-      const int kvi0 = warp * 8 + sp * 2;
+    for (int sp = 0; sp < 2; ++sp) {
+      const int kvi0 = warp * 4 + sp * 2;
       const int kp0  = s_kp[kvi0];
       const int kp1  = s_kp[kvi0 + 1];
       const uint4 v0 = (kp0 >= 0) ? fetch_kv_u4(kp0, true) : make_uint4(0u, 0u, 0u, 0u);
       const uint4 v1 = (kp1 >= 0) ? fetch_kv_u4(kp1, true) : make_uint4(0u, 0u, 0u, 0u);
-      const int col  = (warp * 4 + sp) ^ wswz;
+      const int col  = (warp * 2 + sp) ^ wswz;
       sm.vt[d_base + 0][col] = __byte_perm(v0.x, v1.x, 0x5410u);
       sm.vt[d_base + 1][col] = __byte_perm(v0.x, v1.x, 0x7632u);
       sm.vt[d_base + 2][col] = __byte_perm(v0.y, v1.y, 0x5410u);
@@ -1601,20 +1603,20 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
     }
     __syncthreads();
 
-    // 5. Rescale accO + PV via native gfx12 10-bit FP16 WMMA 16x16x16
+    // 5. Rescale accO[2] + PV via 8 warps = 32 dims/warp (native gfx12 FP16 WMMA 16x16x16!)
     const float al = (r < 8) ? s_alpha[r] : 0.0f;
     #pragma unroll
-    for (int dt = 0; dt < 4; ++dt) {
+    for (int dt = 0; dt < 2; ++dt) {
       #pragma unroll
       for (int i = 0; i < 8; ++i) accO[dt][i] *= al;
     }
-    const int d_warp = warp * 64;
+    const int d_warp = warp * 32;
     #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
       const int koff = ks * 8 + h * 4;
       const uint4 b = *reinterpret_cast<const uint4*>(&s_p[r & 7][koff]);
       #pragma unroll
-      for (int dt = 0; dt < 4; ++dt) {
+      for (int dt = 0; dt < 2; ++dt) {
         const int d0   = d_warp + dt * 16;
         const int rswz = (d0 >> 5) & 7;
         const uint32_t* vrow = sm.vt[d0 + r];
@@ -1627,12 +1629,12 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
     __syncthreads();
   }
 
-  // 6. Fused Epilogue
+  // 6. Fused Epilogue (8 warps = 1 warp per Q head!)
   if (r < 8) {
     const float inv_l = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
-    const int d_warp = warp * 64;
+    const int d_warp = warp * 32;
     #pragma unroll
-    for (int dt = 0; dt < 4; ++dt) {
+    for (int dt = 0; dt < 2; ++dt) {
       const int d0 = d_warp + dt * 16 + 8 * h;
       #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -1642,9 +1644,8 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
   }
   __syncthreads();
 
-  #pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int qh_l = warp * 2 + p;
+  {
+    const int qh_l = warp;
     const int qh   = kvh * 8 + qh_l;
     float v[8];
     #pragma unroll
@@ -2104,6 +2105,16 @@ void launch_q4_qsa_attn(
       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+      k_qsa_attn_prefill_tc<true><<<dim3(2, T), 256, 0, s>>>(
+          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
+          host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
+    } else {
+      k_qsa_attn_prefill_tc<false><<<dim3(2, T), 256, 0, s>>>(
+          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
+          max_ctx, rotg4.enabled, out4096, out4096_h);
+    }
+#else
       k_qsa_attn_prefill_tc<true><<<dim3(2, T), 128, 0, s>>>(
           q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
           host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
@@ -2112,6 +2123,7 @@ void launch_q4_qsa_attn(
           q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
           max_ctx, rotg4.enabled, out4096, out4096_h);
     }
+#endif
     return;
   }
   const int n_splits = (T <= 8) ? QSA_SPLITS_DECODE : QSA_SPLITS_PREFILL;

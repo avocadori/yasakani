@@ -4762,6 +4762,123 @@ __global__ void __launch_bounds__(128, 8) k_linear_bf16_tc_prefill_sk(
   }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+using q4_v4u_hip = uint32_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 q4_nt_u4_hip(const uint4* p) {
+  const q4_v4u_hip v = __builtin_nontemporal_load(reinterpret_cast<const q4_v4u_hip*>(p));
+  return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+// Native gfx12 BF16 WMMA Prefill GEMM for Small-N (gdn.ab [64,2048] & moe.router [256,2048]):
+//   - Replaces scalar mma_bf16 emulation with __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12
+//   - 256B-coalesced NT W loads + 512B-coalesced X loads + 0-conflict ds_read_b128 LDS tiles
+template <int WM, int WN, int SK>
+__global__ void __launch_bounds__(WM * WN * SK * 32, 2) k_linear_bf16_wmma_prefill_hip(
+    const uint16_t* __restrict__ W, const float* __restrict__ X,
+    float* __restrict__ Y, int N, int K, int T, bool add) {
+  constexpr int NWARPS     = WM * WN * SK;
+  constexpr int THRS       = NWARPS * 32;
+  constexpr int BM         = WM * 16;
+  constexpr int BN         = WN * 32;
+  constexpr int K_STEP_U32 = 64 / SK;
+
+  __shared__ __align__(16) union {
+    struct {
+      uint32_t w[BM][68];
+      uint32_t x[BN][68];
+    } tiles;
+    float red[SK][BN][BM + 1];
+  } sm;
+
+  const int tid   = threadIdx.x;
+  const int warp  = tid >> 5;
+  const int lane  = tid & 31;
+  const int rc    = lane & 15;
+  const int hl    = lane >> 4;
+  const int w_k   = warp / (WM * WN);
+  const int w_mn  = warp % (WM * WN);
+  const int w_m   = w_mn / WN;
+  const int w_n   = w_mn % WN;
+  const int r_cta = static_cast<int>(blockIdx.x) * BM;
+  const int t0    = static_cast<int>(blockIdx.y) * BN;
+  if (t0 >= T) return;
+
+  const int u4_stride   = K >> 3;
+  const int k_f4_stride = K >> 2;
+  const uint4*  W_u4    = reinterpret_cast<const uint4*>(W);
+  const float4* X_f4    = reinterpret_cast<const float4*>(X);
+
+  yskn_hip::wmma_v8f acc0 = yskn_hip::wmma_f_zero();
+  yskn_hip::wmma_v8f acc1 = yskn_hip::wmma_f_zero();
+
+  const int r_w        = w_m * 16 + rc;
+  const int t_w0       = w_n * 32 + rc;
+  const int t_w1       = t_w0 + 16;
+  const int k_u32_base = w_k * K_STEP_U32 + hl * 4;
+
+  #pragma unroll 1
+  for (int k = 0; k < K; k += 128) {
+    #pragma unroll
+    for (int i = tid; i < BM * 16; i += THRS) {
+      const int rl = i >> 4;
+      const int q  = i & 15;
+      const int r  = r_cta + rl;
+      const uint4 wv = (r < N) ? q4_nt_u4_hip(W_u4 + size_t(r) * u4_stride + (k >> 3) + q)
+                               : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&sm.tiles.w[rl][q * 4]) = wv;
+    }
+    #pragma unroll
+    for (int i = tid; i < BN * 32; i += THRS) {
+      const int tl = i >> 5;
+      const int q  = i & 31;
+      const int ta = t0 + tl;
+      const float4 fv = (ta < T) ? q4_ldca_f4(X_f4 + size_t(ta) * k_f4_stride + (k >> 2) + q)
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      const __nv_bfloat162 p0 = __floats2bfloat162_rn(fv.x, fv.y);
+      const __nv_bfloat162 p1 = __floats2bfloat162_rn(fv.z, fv.w);
+      uint32_t u0, u1;
+      memcpy(&u0, &p0, 4);
+      memcpy(&u1, &p1, 4);
+      *reinterpret_cast<uint2*>(&sm.tiles.x[tl][q * 2]) = make_uint2(u0, u1);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int kk = 0; kk < K_STEP_U32; kk += 8) {
+      const uint4 a  = *reinterpret_cast<const uint4*>(&sm.tiles.w[r_w][k_u32_base + kk]);
+      const uint4 b0 = *reinterpret_cast<const uint4*>(&sm.tiles.x[t_w0][k_u32_base + kk]);
+      const uint4 b1 = *reinterpret_cast<const uint4*>(&sm.tiles.x[t_w1][k_u32_base + kk]);
+      yskn_hip::wmma_16<false>(acc0, a, b0);
+      yskn_hip::wmma_16<false>(acc1, a, b1);
+    }
+    __syncthreads();
+  }
+
+  const int r_d = w_m * 16 + 8 * hl;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    sm.red[w_k][t_w0][r_d + i] = acc0[i];
+    sm.red[w_k][t_w1][r_d + i] = acc1[i];
+  }
+  __syncthreads();
+
+  #pragma unroll
+  for (int i = tid; i < BM * BN; i += THRS) {
+    const int tl = i / BM;
+    const int rl = i % BM;
+    const int ta = t0 + tl;
+    const int r  = r_cta + rl;
+    if (ta < T && r < N) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int ks = 0; ks < SK; ++ks) sum += sm.red[ks][tl][rl];
+      const size_t idx = size_t(ta) * N + r;
+      Y[idx] = add ? (Y[idx] + sum) : sum;
+    }
+  }
+}
+#endif
+
 }  // namespace
 
 void launch_q4_embed_inject_vision(float* d_H, const uint16_t* d_vis_bf16,
@@ -5094,6 +5211,15 @@ void launch_q4_linear(const Q4Weight& w, const float* x, const __half* x_h_opt, 
       return;
     } else if (w.dtype == 1) {
       if (w.rows <= 256 && (w.cols & 127) == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (w.rows <= 128) {
+          k_linear_bf16_wmma_prefill_hip<1, 1, 4><<<dim3((w.rows + 15) / 16, (T + 31) / 32), 128, 0, s>>>(
+              static_cast<const uint16_t*>(w.data), x, y, w.rows, w.cols, T, add);
+        } else {
+          k_linear_bf16_wmma_prefill_hip<2, 2, 2><<<dim3((w.rows + 31) / 32, (T + 63) / 64), 256, 0, s>>>(
+              static_cast<const uint16_t*>(w.data), x, y, w.rows, w.cols, T, add);
+        }
+#else
         if (w.rows <= 128) {
           k_linear_bf16_tc_prefill_sk<1, 16><<<dim3((w.rows + 15) / 16, (T + 15) / 16), 128, 0, s>>>(
               static_cast<const uint16_t*>(w.data), x, y, w.rows, w.cols, T, add);
@@ -5101,6 +5227,7 @@ void launch_q4_linear(const Q4Weight& w, const float* x, const __half* x_h_opt, 
           k_linear_bf16_tc_prefill_sk<2, 16><<<dim3((w.rows + 31) / 32, (T + 15) / 16), 128, 0, s>>>(
               static_cast<const uint16_t*>(w.data), x, y, w.rows, w.cols, T, add);
         }
+#endif
         return;
       }
       k_linear_tc_gemm<2><<<tc_grid, 128, 0, s>>>(w.data, nullptr, nullptr, x, y, w.rows, w.cols, T, add);
