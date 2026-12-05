@@ -343,13 +343,13 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
 template <bool UsePDL>
 __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
     const float* iq, const uint8_t* kp_fp8, const float* kp_sc,
-    const int32_t* d_pos0, int G_cap, float* __restrict__ scores) {
+    const int32_t* d_pos0, int G_cap, float* __restrict__ scores, int t_off = 0) {
   const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int t = blockIdx.y;
   if (g >= G_cap) return;
   if constexpr (UsePDL) q4_pdl_wait();
-  const int q_count = q4_ldca_i32(d_pos0) + t + 1;
+  const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
   const int complete_g = q_count >> 2;
   if (g >= complete_g) {
     if (lane == 0) scores[size_t(t) * G_cap + g] = -1e30f;
@@ -377,7 +377,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
 template <bool UsePDL>
 __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
     float* scores, const int32_t* d_pos0, int G_cap,
-    int32_t* __restrict__ sel_idx) {
+    int32_t* __restrict__ sel_idx, int t_off = 0) {
   __shared__ uint32_t hist[256];
   __shared__ uint32_t s_prefix;
   __shared__ int s_rem;
@@ -385,7 +385,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
   if constexpr (UsePDL) q4_pdl_wait();
-  const int q_count = q4_ldca_i32(d_pos0) + t + 1;
+  const int q_count = q4_ldca_i32(d_pos0) + t_off + t + 1;
   const int complete_g = q_count >> 2;
   const float* sc = scores + size_t(t) * G_cap;
   int32_t* out = sel_idx + size_t(t) * 2051;
@@ -1151,16 +1151,21 @@ void launch_q4_qsa_idx_restore_slot(
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
     const int32_t* d_pos0, int T, int max_groups_cap, int32_t* d_sel_idx,
-    float* d_idx_scores, cudaStream_t s) {
+    float* d_idx_scores, cudaStream_t s, int score_batch_cap) {
   if (T == 1 && q4_pdl_enabled(4)) {
     q4_launch_pdl<4>(dim3((max_groups_cap + 7) / 8, 1), dim3(256), 0, s, k_qsa_idx_score_pdl<true>,
-                     iq, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores);
+                     iq, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores, 0);
     q4_launch_pdl<4>(dim3(1), dim3(256), 0, s, k_qsa_idx_topk512_pdl<true>,
-                     d_idx_scores, d_pos0, max_groups_cap, d_sel_idx);
+                     d_idx_scores, d_pos0, max_groups_cap, d_sel_idx, 0);
   } else {
-    k_qsa_idx_score_pdl<false><<<dim3((max_groups_cap + 7) / 8, T), 256, 0, s>>>(
-        iq, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores);
-    k_qsa_idx_topk512_pdl<false><<<T, 256, 0, s>>>(d_idx_scores, d_pos0, max_groups_cap, d_sel_idx);
+    const int step = (score_batch_cap > 0) ? score_batch_cap : T;
+    for (int t0 = 0; t0 < T; t0 += step) {
+      const int tb = (t0 + step <= T) ? step : (T - t0);
+      k_qsa_idx_score_pdl<false><<<dim3((max_groups_cap + 7) / 8, tb), 256, 0, s>>>(
+          iq + size_t(t0) * 512, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores, t0);
+      k_qsa_idx_topk512_pdl<false><<<tb, 256, 0, s>>>(
+          d_idx_scores, d_pos0, max_groups_cap, d_sel_idx + size_t(t0) * 2051, t0);
+    }
   }
 }
 

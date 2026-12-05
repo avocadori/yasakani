@@ -230,7 +230,7 @@ void launch_q4_qsa_idx_restore_slot(
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
     const int32_t* d_pos0, int T, int max_groups_cap, int32_t* d_sel_idx,
-    float* d_idx_scores, cudaStream_t s);
+    float* d_idx_scores, cudaStream_t s, int score_batch_cap = 0);
 
 void launch_q4_qsa_attn(
     const float* q, const float* gate,

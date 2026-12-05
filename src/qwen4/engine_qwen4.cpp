@@ -1443,8 +1443,14 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
       if (pf_prof) g_pf_prof.mark_b(st_);
       if (sparse_now) {
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_IDX, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+        const int idx_score_t = (max_ctx_ > 131072) ? 64 : kTmax;
+        launch_q4_qsa_index_select(d_qsa_iq_, lw.idx_kp_fp8, lw.idx_kp_sc, d_pos0_, T, max_groups_cap,
+                                   d_sel_idx_, d_idx_scores_, st_, idx_score_t);
+#else
         launch_q4_qsa_index_select(d_qsa_iq_, lw.idx_kp_fp8, lw.idx_kp_sc, d_pos0_, T, max_groups_cap,
                                    d_sel_idx_, d_idx_scores_, st_);
+#endif
         if (pf_prof) g_pf_prof.mark_b(st_);
       }
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
@@ -1763,7 +1769,11 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   }
   const bool do_pf_prof = (N >= 512) && PrefillProf::enabled();
   if (do_pf_prof) g_pf_prof.begin();
+#if defined(__HIP_PLATFORM_AMD__)
+  const int idx_chunk_cap = kTmax;
+#else
   const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
+#endif
   const int pos_end = pos_ + N;
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
   int off = 0;
@@ -1870,7 +1880,11 @@ int32_t EngineQwen4::prefill_multimodal(
   std::vector<int32_t> h_vpos;
   h_vpos.reserve(chunk_max);
 
+#if defined(__HIP_PLATFORM_AMD__)
+  const int idx_chunk_cap = kTmax;
+#else
   const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
+#endif
   int off = 0;
   int vis_cursor = 0;
   while (off < N) {
