@@ -240,7 +240,7 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
-    int host_ctx_len = 0);
+    int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr);
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();

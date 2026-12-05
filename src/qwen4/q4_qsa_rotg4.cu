@@ -301,9 +301,17 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       if (pos < Q4RotG4Layer::kSinks) {
         rotg4.ksink[(size_t(kh) * Q4RotG4Layer::kSinks + pos) * 256 + d] = kbf;
       }
+#if defined(__HIP_PLATFORM_AMD__)
+      if (t + Q4RotG4Layer::kRing >= T) {
+        const int rslot = pos & Q4RotG4Layer::kRingMask;
+        rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = kbf;
+        if (kh == 0 && d == 0) rotg4.rtag[rslot] = pos + 1;
+      }
+#else
       const int rslot = pos & Q4RotG4Layer::kRingMask;
       rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = kbf;
       if (kh == 0 && d == 0) rotg4.rtag[rslot] = pos + 1;
+#endif
       rotg4_encode_256(kr,
                        rotg4.kp + (size_t(kh) * max_ctx + pos) * 128,
                        rotg4.ks + (size_t(kh) * max_ctx + pos));
@@ -321,8 +329,15 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
       if (pos < Q4RotG4Layer::kSinks) {
         rotg4.vsink[(size_t(vh) * Q4RotG4Layer::kSinks + pos) * 256 + d] = vbf;
       }
+#if defined(__HIP_PLATFORM_AMD__)
+      if (t + Q4RotG4Layer::kRing >= T) {
+        const int rslot = pos & Q4RotG4Layer::kRingMask;
+        rotg4.vring[(size_t(vh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = vbf;
+      }
+#else
       const int rslot = pos & Q4RotG4Layer::kRingMask;
       rotg4.vring[(size_t(vh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = vbf;
+#endif
       rotg4_encode_256(vr,
                        rotg4.vp + (size_t(vh) * max_ctx + pos) * 128,
                        rotg4.vs + (size_t(vh) * max_ctx + pos));
@@ -1334,11 +1349,26 @@ __device__ __forceinline__ void qsa_wfwht256_inv(float (&v)[8], int lane) {
   }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256) k_qsa_mark_used_kv(
+    const int32_t* __restrict__ sel_idx, int total, int n_ctx, uint32_t* __restrict__ mask) {
+  const int i = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  if (i >= total) return;
+  const int kp = sel_idx[i];
+  if (static_cast<unsigned>(kp) < static_cast<unsigned>(n_ctx)) {
+    const uint32_t bit = 1u << (kp & 31);
+    uint32_t* p = mask + (kp >> 5);
+    if ((*p & bit) == 0u) atomicOr(p, bit);
+  }
+}
+#endif
+
 // 1-Pass RotG4 KV Pre-Decode into contiguous [2, n_ctx, 256] BF16 scratch (reuses idle d_qkvz_ & d_qsa_po_!).
 // Eliminates 512x redundant 4-bit RotG4 KV decodes per chunk during prefill (n_ctx <= 16384)!
 __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
     Q4RotG4Layer rotg4, int max_ctx, int n_ctx,
-    uint16_t* __restrict__ k_dec, uint16_t* __restrict__ v_dec) {
+    uint16_t* __restrict__ k_dec, uint16_t* __restrict__ v_dec,
+    const uint32_t* __restrict__ used_mask = nullptr) {
   const int tid  = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1346,6 +1376,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
   const float r_lut_g4 = R4_G4[lane & 15];
   const float r_lut_m4 = R4_M4[lane & 15];
 #else
+  (void)used_mask;
   __shared__ float s_lut_g4[16];
   __shared__ float s_lut_m4[16];
   if (tid < 16) {
@@ -1358,6 +1389,9 @@ __global__ void __launch_bounds__(128, 8) k_qsa_rotg4_decode_all_kv(
   const int kvh = static_cast<int>(blockIdx.x);  // 0..1
   const int kp  = static_cast<int>(blockIdx.y) * 4 + warp;
   if (kp >= n_ctx) return;
+#if defined(__HIP_PLATFORM_AMD__)
+  if (used_mask && !((used_mask[kp >> 5] >> (kp & 31)) & 1u)) return;
+#endif
 
   uint4 ku, vu;
   if (kp < Q4RotG4Layer::kSinks) {
@@ -1487,7 +1521,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
     }
     __syncthreads();
 
-    #pragma unroll
+    #pragma unroll 1
     for (int s = 0; s < 8; ++s) {
       const int kvi = warp * 8 + s;
       const int kp  = s_kp[kvi];
@@ -1548,7 +1582,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_tc(
 
     // 4. Load/Decode V[32][256] packed as f16x2 into XOR-swizzled sm.vt[256][17]
     const int d_base = lane * 8;
-    #pragma unroll
+    #pragma unroll 1
     for (int sp = 0; sp < 4; ++sp) {
       const int kvi0 = warp * 8 + sp * 2;
       const int kp0  = s_kp[kvi0];
@@ -2049,11 +2083,27 @@ void launch_q4_qsa_attn(
     const int32_t* d_sel_idx, const int32_t* d_pos0, int T, int max_ctx,
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
-    uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len) {
+    uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len,
+    uint32_t* used_mask_scratch) {
   if (T >= 16) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+      const uint32_t* umask = nullptr;
+      if (d_sel_idx && used_mask_scratch) {
+        const int n_words = (host_ctx_len + 31) >> 5;
+        cudaMemsetAsync(used_mask_scratch, 0, size_t(n_words) * sizeof(uint32_t), s);
+        const int total_sel = T * 2051;
+        k_qsa_mark_used_kv<<<(total_sel + 255) / 256, 256, 0, s>>>(
+            d_sel_idx, total_sel, host_ctx_len, used_mask_scratch);
+        umask = used_mask_scratch;
+      }
+      k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
+          rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch, umask);
+#else
+      (void)used_mask_scratch;
       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
+#endif
       k_qsa_attn_prefill_tc<true><<<dim3(2, T), 128, 0, s>>>(
           q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
           host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);

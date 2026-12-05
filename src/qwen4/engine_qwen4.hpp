@@ -707,7 +707,11 @@ class EngineQwen4 {
   float* d_gdn_S_pool_ = nullptr;     // Contiguous [30, 32, 128, 128] FP32 (60 MiB)
   float* d_gdn_conv_pool_ = nullptr;  // Contiguous [30, 8192, 3] FP32 (2.81 MiB)
 
+#if defined(__HIP_PLATFORM_AMD__)
+  static constexpr int kTmax = 1024;
+#else
   static constexpr int kTmax = 512;
+#endif
   int32_t *d_ids_ = nullptr, *d_pos0_ = nullptr, *d_tok_out_ = nullptr;
   float *d_H_ = nullptr, *d_Hn_ = nullptr, *d_hc_lo_ = nullptr, *d_hc_inj_ = nullptr;
   __half *d_Hn_h_ = nullptr, *d_hc_lo_h_ = nullptr, *d_x_h_ = nullptr;
@@ -722,6 +726,13 @@ class EngineQwen4 {
   float *d_qsa_in_ = nullptr, *d_qsa_qkv_tmp_ = nullptr, *d_qsa_idx_tmp_ = nullptr;
   float *d_qsa_q_ = nullptr, *d_qsa_gate_ = nullptr, *d_qsa_iq_ = nullptr, *d_qsa_out_ = nullptr;
   float *d_qsa_pm_ = nullptr, *d_qsa_pl_ = nullptr, *d_qsa_po_ = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+  uint16_t* d_qsa_predec_k_ = nullptr;
+  uint16_t* d_qsa_predec_v_ = nullptr;
+  uint32_t* d_qsa_predec_mask_ = nullptr;
+  int qsa_predec_cap_ = 0;
+  int qsa_predec_mask_cap_ = 0;
+#endif
   int32_t* d_sel_idx_ = nullptr;
   float* d_idx_scores_ = nullptr;
   float *d_rlog_ = nullptr, *d_ew_ = nullptr, *d_sh_g_ = nullptr;

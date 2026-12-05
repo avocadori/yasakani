@@ -673,7 +673,11 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   d_qsa_pl_ = static_cast<float*>(alloc_gpu(qsa_sp_slots * 16 * 4));
   d_qsa_po_ = static_cast<float*>(alloc_gpu(qsa_sp_slots * 16 * 256 * 4));
   d_sel_idx_ = static_cast<int32_t*>(alloc_gpu(size_t(kTmax) * 2051 * sizeof(int32_t)));
+#if defined(__HIP_PLATFORM_AMD__)
+  const int idx_score_t = (max_ctx_ > 131072) ? 64 : 512;
+#else
   const int idx_score_t = (max_ctx_ > 131072) ? 64 : kTmax;
+#endif
   d_idx_scores_ = static_cast<float*>(alloc_gpu(size_t(idx_score_t) * max_groups * sizeof(float)));
   d_rlog_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 256 * 4));
   d_eid_ = static_cast<uint32_t*>(alloc_gpu(size_t(kTmax) * 8 * sizeof(uint32_t)));
@@ -745,6 +749,11 @@ EngineQwen4::~EngineQwen4() {
   if (h_ple_stage_h_) cudaFreeHost(h_ple_stage_h_);
   if (h_ple_pinned_) cudaFreeHost(h_ple_pinned_);
   ple_mmap_.close();
+#if defined(__HIP_PLATFORM_AMD__)
+  if (d_qsa_predec_k_) cudaFree(d_qsa_predec_k_);
+  if (d_qsa_predec_v_) cudaFree(d_qsa_predec_v_);
+  if (d_qsa_predec_mask_) cudaFree(d_qsa_predec_mask_);
+#endif
   for (void* p : gpu_allocs_) cudaFree(p);
   if (ev_ple_stage_done_) cudaEventDestroy(ev_ple_stage_done_);
   if (ev_ple_start_) cudaEventDestroy(ev_ple_start_);
@@ -1444,7 +1453,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
       if (sparse_now) {
         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_IDX, st_);
 #if defined(__HIP_PLATFORM_AMD__)
-        const int idx_score_t = (max_ctx_ > 131072) ? 64 : kTmax;
+        const int idx_score_t = (max_ctx_ > 131072) ? 64 : 512;
         launch_q4_qsa_index_select(d_qsa_iq_, lw.idx_kp_fp8, lw.idx_kp_sc, d_pos0_, T, max_groups_cap,
                                    d_sel_idx_, d_idx_scores_, st_, idx_score_t);
 #else
@@ -1454,6 +1463,75 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         if (pf_prof) g_pf_prof.mark_b(st_);
       }
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+      const int ctx_end = pos_ + T;
+      uint16_t* qsa_k_scr = nullptr;
+      uint16_t* qsa_v_scr = nullptr;
+      uint32_t* qsa_mask_scr = nullptr;
+      int qsa_predec_len = 0;
+      if (T >= 16 && lw.rotg4.enabled) {
+        if (ctx_end <= 32768) {
+          qsa_k_scr = reinterpret_cast<uint16_t*>(d_qkvz_);
+          qsa_v_scr = reinterpret_cast<uint16_t*>(d_qsa_po_);
+          qsa_predec_len = ctx_end;
+        } else {
+          if (ctx_end > qsa_predec_cap_) {
+            int new_cap = 32768;
+            while (new_cap < ctx_end && new_cap < max_ctx_) new_cap <<= 1;
+            if (new_cap > max_ctx_) new_cap = max_ctx_;
+            const size_t kv_bytes = size_t(2) * new_cap * 256 * sizeof(uint16_t);
+            if (d_qsa_predec_k_ || d_qsa_predec_v_) {
+              cudaStreamSynchronize(st_);
+              if (d_qsa_predec_k_) { cudaFree(d_qsa_predec_k_); d_qsa_predec_k_ = nullptr; }
+              if (d_qsa_predec_v_) { cudaFree(d_qsa_predec_v_); d_qsa_predec_v_ = nullptr; }
+              qsa_predec_cap_ = 0;
+            }
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                free_b > 2 * kv_bytes + (256ull << 20)) {
+              uint16_t* nk = nullptr;
+              uint16_t* nv = nullptr;
+              if (cudaMalloc(&nk, kv_bytes) == cudaSuccess &&
+                  cudaMalloc(&nv, kv_bytes) == cudaSuccess) {
+                d_qsa_predec_k_ = nk;
+                d_qsa_predec_v_ = nv;
+                qsa_predec_cap_ = new_cap;
+              } else {
+                if (nk) cudaFree(nk);
+                if (nv) cudaFree(nv);
+              }
+            }
+          }
+          if (ctx_end <= qsa_predec_cap_ && d_qsa_predec_k_ && d_qsa_predec_v_) {
+            qsa_k_scr = d_qsa_predec_k_;
+            qsa_v_scr = d_qsa_predec_v_;
+            qsa_predec_len = ctx_end;
+          }
+        }
+        if (qsa_predec_len > 0 && sparse_now) {
+          if (ctx_end > qsa_predec_mask_cap_) {
+            int mcap = std::max(16384, qsa_predec_cap_);
+            while (mcap < ctx_end && mcap < max_ctx_) mcap <<= 1;
+            if (mcap > max_ctx_) mcap = max_ctx_;
+            if (d_qsa_predec_mask_) {
+              cudaStreamSynchronize(st_);
+              cudaFree(d_qsa_predec_mask_);
+              d_qsa_predec_mask_ = nullptr;
+              qsa_predec_mask_cap_ = 0;
+            }
+            const size_t mbytes = size_t((mcap + 31) >> 5) * sizeof(uint32_t);
+            if (cudaMalloc(&d_qsa_predec_mask_, mbytes) == cudaSuccess) {
+              qsa_predec_mask_cap_ = mcap;
+            }
+          }
+          if (ctx_end <= qsa_predec_mask_cap_) qsa_mask_scr = d_qsa_predec_mask_;
+        }
+      }
+      launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
+                         sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
+                         d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_,
+                         qsa_k_scr, qsa_v_scr, qsa_predec_len, qsa_mask_scr);
+#else
       const bool use_qsa_predec = (T >= 16 && lw.rotg4.enabled && (pos_ + T) <= 16384);
       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
                          sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
@@ -1461,6 +1539,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
                          use_qsa_predec ? reinterpret_cast<uint16_t*>(d_qkvz_) : nullptr,
                          use_qsa_predec ? reinterpret_cast<uint16_t*>(d_qsa_po_) : nullptr,
                          use_qsa_predec ? (pos_ + T) : 0);
+#endif
       if (pf_prof) g_pf_prof.mark_b(st_);
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_O_HC, st_);
       run_out_hc_combine(lw.qsa_o, d_qsa_out_, d_qsa_out_h_, attn_hc_desc, T, use_pdl_lin);
