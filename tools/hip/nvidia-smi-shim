@@ -1,0 +1,24 @@
+#!/bin/bash
+# Answers the `nvidia-smi --query-gpu=...` query of yasakani/gpu.py for an AMD card, so the planner sees the card's real
+# VRAM.  Use it through YASAKANI_NVIDIA_SMI=/path/to/nvidia-smi-shim.  The card is the first DRM device of vendor 0x1002
+# (AMD) that reports VRAM, or the one named by YSKN_DRM_CARD (for example card1).
+d=""
+if [ -n "${YSKN_DRM_CARD:-}" ]; then d=/sys/class/drm/$YSKN_DRM_CARD/device; else
+  for c in /sys/class/drm/card[0-9]*; do
+    [ -f "$c/device/mem_info_vram_total" ] && [ "$(cat "$c/device/vendor" 2>/dev/null)" = "0x1002" ] && { d=$c/device; break; }
+  done
+fi
+[ -n "$d" ] && [ -f "$d/mem_info_vram_total" ] || { echo "nvidia-smi shim: no AMD card with VRAM found" >&2; exit 2; }
+tot=$(( $(cat "$d/mem_info_vram_total") / 1048576 )); used=$(( $(cat "$d/mem_info_vram_used") / 1048576 ))
+name=$(cat "$d/product_name" 2>/dev/null); name=${name:-AMD Radeon GPU}
+q=""; for a in "$@"; do case "$a" in --query-gpu=*) q=${a#--query-gpu=};; esac; done
+[ -z "$q" ] && { echo "nvidia-smi shim: only --query-gpu is answered" >&2; exit 2; }
+out=""; IFS=, read -ra F <<< "$q"
+for f in "${F[@]}"; do
+  case "$f" in
+    index) v=0;; uuid) v="[N/A]";; name) v="$name";; compute_cap) v=12.0;;
+    memory.total) v=$tot;; memory.used) v=$used;; driver_version) v=hip7;; *) v="[N/A]";;
+  esac
+  out="$out${out:+, }$v"
+done
+echo "$out"
