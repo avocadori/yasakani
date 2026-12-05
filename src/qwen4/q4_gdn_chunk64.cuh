@@ -90,9 +90,13 @@ constexpr size_t Q4_GDN_S2_SMEM =
     sizeof(float) * (Q4_GDN_C * 40 + Q4_GDN_GD * 40 + Q4_GDN_C * 68 + Q4_GDN_C); // 48,384 B (47.25 KB -> 2 CTAs/SM!)
 
 __device__ __forceinline__ unsigned gdn_f2tf32(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_PLATFORM_AMD__)
   unsigned r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = yskn_hip::f2tf32_rna(x);
+#else
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+#endif
   return r;
 #else
   return __float_as_uint(x);
@@ -100,12 +104,16 @@ __device__ __forceinline__ unsigned gdn_f2tf32(float x) {
 }
 
 __device__ __forceinline__ void gdn_mma_tf32(float* d, const unsigned* a, unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+  { float _c[4] = {d[0], d[1], d[2], d[3]}; const unsigned _a[4] = {a[0], a[1], a[2], a[3]}; yskn_hip::mma_tf32(_c, _a, b0, b1); d[0] = _c[0]; d[1] = _c[1]; d[2] = _c[2]; d[3] = _c[3]; }
+#else
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 #else
   (void)d; (void)a; (void)b0; (void)b1;
 #endif
@@ -911,6 +919,11 @@ inline void launch_q4_gdn_state_chunk64(
     float* S_state, float* core_out,
     int T, const Q4GdnChunkWorkspace& ws, cudaStream_t s,
     int force_min_chunk_T = 128, int max_l2_chunks = 8) {
+#if defined(__HIP_PLATFORM_AMD__)
+  // Stage 1 needs Q4_GDN_S1_SMEM (85 KB) of LDS; RDNA 4 has 64 KB per workgroup, so the launch would fail.  Until stage 1
+  // fits, every length takes the sequential register-state kernel (correct for any T, slower for long prompts).
+  force_min_chunk_T = 0x7fffffff;
+#endif
   if (T < force_min_chunk_T || T < Q4_GDN_C || ws.max_chunks <= 0 || !ws.wy_w || !ws.wy_u || !ws.wy_a) {
     if (T > 0) {
       q4_gdn_detail::k_q4_gdn_state_reg_tail<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(

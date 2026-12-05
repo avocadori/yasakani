@@ -106,8 +106,12 @@ bool dt_can_coreside(const void* fn, int threads, int req_ctas, int sm_reserve =
 __device__ __forceinline__ uint4 dt_ldl2pf_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const unsigned* _q = reinterpret_cast<const unsigned*>(p); r.x = __builtin_nontemporal_load(_q + 0); r.y = __builtin_nontemporal_load(_q + 1); r.z = __builtin_nontemporal_load(_q + 2); r.w = __builtin_nontemporal_load(_q + 3); }
+#else
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 #else
   return __ldg(p);
@@ -117,8 +121,12 @@ __device__ __forceinline__ uint4 dt_ldl2pf_u4(const uint4* p) {
 __device__ __forceinline__ int4 dt_ldl2pf_i4(const int4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   int4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const int* _q = reinterpret_cast<const int*>(p); r.x = __builtin_nontemporal_load(_q + 0); r.y = __builtin_nontemporal_load(_q + 1); r.z = __builtin_nontemporal_load(_q + 2); r.w = __builtin_nontemporal_load(_q + 3); }
+#else
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.s32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 #else
   return __ldg(p);
@@ -127,53 +135,85 @@ __device__ __forceinline__ int4 dt_ldl2pf_i4(const int4* p) {
 
 __device__ __forceinline__ uint4 dt_ldca_u4(const uint4* p) {
   uint4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const unsigned* _q = reinterpret_cast<const unsigned*>(p); r.x = (*(_q + 0)); r.y = (*(_q + 1)); r.z = (*(_q + 2)); r.w = (*(_q + 3)); }
+#else
   asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ int4 dt_ldca_i4(const int4* p) {
   int4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const int* _q = reinterpret_cast<const int*>(p); r.x = (*(_q + 0)); r.y = (*(_q + 1)); r.z = (*(_q + 2)); r.w = (*(_q + 3)); }
+#else
   asm volatile("ld.global.ca.v4.s32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ int32_t dt_ldca_i32(const int32_t* p) {
   int32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = (*(reinterpret_cast<const int*>(p)));
+#else
   asm volatile("ld.global.ca.s32 %0, [%1];" : "=r"(r) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ float4 dt_ldca_f4(const float4* p) {
   float4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const float* _q = reinterpret_cast<const float*>(p); r.x = (*(_q + 0)); r.y = (*(_q + 1)); r.z = (*(_q + 2)); r.w = (*(_q + 3)); }
+#else
   asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ float dt_ldca_f32(const float* p) {
   float r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = (*(reinterpret_cast<const float*>(p)));
+#else
   asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(r) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ float dt_ldcg_f32(const float* p) {
   float r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = __hip_atomic_load(reinterpret_cast<const float*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
   asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ float4 dt_ldcg_f4(const float4* p) {
   float4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const float* _q = reinterpret_cast<const float*>(p); r.x = __hip_atomic_load(_q + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); r.y = __hip_atomic_load(_q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); r.z = __hip_atomic_load(_q + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); r.w = __hip_atomic_load(_q + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+#else
   asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ int32_t dt_ldcg_i32(const int32_t* p) {
   int32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = __hip_atomic_load(reinterpret_cast<const int*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
   asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(r) : "l"(p));
+#endif
   return r;
 }
 
@@ -191,7 +231,11 @@ __device__ __forceinline__ void dt_pdl_trigger() {
 
 __device__ __forceinline__ uint32_t dt_ld_acq_u32(const uint32_t* p) {
   uint32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = __hip_atomic_load(reinterpret_cast<const unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
+#endif
   return r;
 }
 
@@ -199,17 +243,29 @@ __device__ __forceinline__ void dt_gpu_barrier(
     uint32_t* bar_cnt, uint32_t* bar_gen, uint32_t cur_gen, int n_ctas) {
   __syncthreads();
   if (threadIdx.x == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __threadfence();
+#else
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#endif
     const uint32_t arrived = atomicAdd(bar_cnt, 1u) + 1u;
     if (arrived == static_cast<uint32_t>(n_ctas)) {
       atomicExch(bar_cnt, 0u);
+#if defined(__HIP_PLATFORM_AMD__)
+      __hip_atomic_store(reinterpret_cast<unsigned*>(bar_gen), (unsigned)(cur_gen + 1u), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
       asm volatile("st.release.gpu.global.u32 [%0], %1;"
                    :: "l"(bar_gen), "r"(cur_gen + 1u) : "memory");
+#endif
     } else {
       uint32_t g;
       do {
+#if defined(__HIP_PLATFORM_AMD__)
+        g = __hip_atomic_load(reinterpret_cast<const unsigned*>(bar_gen), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                      : "=r"(g) : "l"(bar_gen) : "memory");
+#endif
       } while (g == cur_gen);
     }
   }
@@ -442,12 +498,16 @@ __device__ __forceinline__ unsigned dt_lno_field(const unsigned* w, int i) {
 }
 
 __device__ __forceinline__ void dt_lno_mma_s8(int* d, const unsigned* a, uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+  { int _d[4] = {d[0], d[1], d[2], d[3]}; const unsigned _a[4] = {a[0], a[1], a[2], a[3]}; yskn_hip::mma_s8s8_wmma(_d, _a, b.x, b.y); d[0] = _d[0]; d[1] = _d[1]; d[2] = _d[2]; d[3] = _d[3]; }
+#else
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+#endif
 #else
   (void)d; (void)a; (void)b;
 #endif
@@ -457,12 +517,16 @@ __device__ __forceinline__ void dt_mma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+  { float _c[4] = {d0, d1, d2, d3}; const unsigned _a[4] = {a0, a1, a2, a3}; yskn_hip::mma_f16(_c, _a, b0, b1); d0 = _c[0]; d1 = _c[1]; d2 = _c[2]; d3 = _c[3]; }
+#else
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 #else
   (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
@@ -477,7 +541,11 @@ __device__ __forceinline__ uint32_t dt_e2m1x2_u32(uint32_t byte) {
 
 __device__ __forceinline__ uint32_t dt_ldca_u32(const uint32_t* p) {
   uint32_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = (*(reinterpret_cast<const unsigned*>(p)));
+#else
   asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(r) : "l"(p));
+#endif
   return r;
 }
 
@@ -2878,7 +2946,11 @@ k_dt_hc_pre_up_mix_tc_m8_pdl(
   if (tid == 0) {
     if (atomicAdd(arrived_cnt, 1u) + 1u == static_cast<uint32_t>(gridDim.x)) {
       *arrived_cnt = 0u;
+#if defined(__HIP_PLATFORM_AMD__)
+      __hip_atomic_store(reinterpret_cast<unsigned*>(slot_gen), (unsigned)(gen + 1u), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
       asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(slot_gen), "r"(gen + 1u) : "memory");
+#endif
     }
   }
 }

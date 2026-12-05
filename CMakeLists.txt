@@ -155,10 +155,33 @@ endif()
 option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll / libyskn_qwen4.so)" OFF)
 option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN4=ON" OFF)
 set(YSKN_Q4_CUDA_ARCHITECTURES "86;89;120a" CACHE STRING "CUDA SM architectures for yskn_qwen4 (86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")
-if(YSKN_WITH_QWEN4)
-  if(YSKN_HIP)
-    message(FATAL_ERROR "YSKN_WITH_QWEN4 requires NVIDIA CUDA (YSKN_HIP=OFF).")
-  endif()
+if(YSKN_WITH_QWEN4 AND YSKN_HIP)
+  # AMD ROCm HIP build of the Qwen4 engine (RDNA 4 only: the mma.sync tiles run on gfx12 WMMA, src/hip/qwen4/q4_hip.h).
+  set(YSKN_Q4_HIP_SRCS
+    src/qwen4/q4_linear_moe.cu src/qwen4/q4_hc_ple.cu src/qwen4/q4_gdn.cu src/qwen4/q4_qsa_rotg4.cu
+    src/qwen4/q4_moe_turbo.cu src/qwen4/q4_moe_lnord.cu src/qwen4/q4_dense_turbo.cu src/qwen4/q4_lnord_dense.cu
+    src/qwen4/q4_dflash2.cu src/qwen4/q4_vision.cu src/qwen4/engine_qwen4.cpp src/qwen4/qwen4_capi.cpp)
+  set(_Q4_HIP_ARCH_FLAGS "")
+  foreach(arch IN LISTS YSKN_HIP_ARCHITECTURES)
+    if(NOT arch MATCHES "^gfx120[01]$")
+      message(FATAL_ERROR "YSKN_WITH_QWEN4 with YSKN_HIP needs RDNA 4 targets only (-DYSKN_HIP_ARCHITECTURES=gfx1201)")
+    endif()
+    list(APPEND _Q4_HIP_ARCH_FLAGS "--offload-arch=${arch}")
+  endforeach()
+  add_library(yskn_qwen4 SHARED ${YSKN_Q4_HIP_SRCS})
+  target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat)
+  target_include_directories(yskn_qwen4 PRIVATE src/qwen4 include third_party "${ROCM_ROOT}/include")
+  target_compile_definitions(yskn_qwen4 PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1 YSKN_HIP_RDNA4=1 YSKN_Q4_BUILD NOMINMAX)
+  set_source_files_properties(${YSKN_Q4_HIP_SRCS} PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-include;${CMAKE_SOURCE_DIR}/src/hip/qwen4/q4_hip.h;-O3;-ffast-math;-Wno-unused-result;${_Q4_HIP_ARCH_FLAGS}"
+  )
+  set_target_properties(yskn_qwen4 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  target_link_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/lib")
+  target_link_libraries(yskn_qwen4 PRIVATE amdhip64)
+  target_link_options(yskn_qwen4 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_Q4_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+  message(STATUS "YSKN_HIP: Qwen4 engine (libyskn_qwen4.so) for RDNA 4")
+elseif(YSKN_WITH_QWEN4)
   set(YSKN_Q4_GENCODE_FLAGS "")
   foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")

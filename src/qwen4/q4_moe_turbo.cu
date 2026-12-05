@@ -66,16 +66,24 @@ namespace {
 // ---- Cache-streaming PTX loads (evict-first in L1/L2 for 1-use weights!) ----
 __device__ __forceinline__ uint4 ldcs_u4(const uint4* p) {
   uint4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const unsigned* _q = reinterpret_cast<const unsigned*>(p); r.x = __builtin_nontemporal_load(_q + 0); r.y = __builtin_nontemporal_load(_q + 1); r.z = __builtin_nontemporal_load(_q + 2); r.w = __builtin_nontemporal_load(_q + 3); }
+#else
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 }
 
 __device__ __forceinline__ uint4 ldl2pf_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
+#if defined(__HIP_PLATFORM_AMD__)
+  { const unsigned* _q = reinterpret_cast<const unsigned*>(p); r.x = __builtin_nontemporal_load(_q + 0); r.y = __builtin_nontemporal_load(_q + 1); r.z = __builtin_nontemporal_load(_q + 2); r.w = __builtin_nontemporal_load(_q + 3); }
+#else
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+#endif
   return r;
 #else
   return __ldg(p);
@@ -91,7 +99,11 @@ __device__ __forceinline__ uint4 ld_w_u4(const uint4* p) {
 
 __device__ __forceinline__ uint16_t ldcs_u16(const uint16_t* p) {
   uint16_t r;
+#if defined(__HIP_PLATFORM_AMD__)
+  r = __builtin_nontemporal_load(reinterpret_cast<const unsigned short*>(p));
+#else
   asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(r) : "l"(p));
+#endif
   return r;
 }
 
