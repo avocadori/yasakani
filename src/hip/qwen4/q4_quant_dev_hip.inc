@@ -44,3 +44,37 @@ __device__ __forceinline__ float4 q4_ldcg_f4(const float4* p) {
 }
 __device__ __forceinline__ void q4_pdl_trigger() {}
 __device__ __forceinline__ void q4_pdl_wait() {}
+// 0.6.5 helpers: evict-first / read-only loads map to non-temporal and plain loads on RDNA 4.
+__device__ __forceinline__ uint4 q4_ld_evict_u4(const uint4* p) { return q4_ldl2pf_u4(p); }
+__device__ __forceinline__ uint2 q4_ld_evict_u2(const uint2* p) { return q4_ldcs_u2(p); }
+__device__ __forceinline__ uint32_t q4_ld_evict_u32(const uint32_t* p) { return q4_hip_nt(reinterpret_cast<const unsigned*>(p)); }
+__device__ __forceinline__ float2 q4_ldca_f2(const float2* p) { return *p; }
+__device__ __forceinline__ float4 q4_ldro_f4(const float4* p) { return __ldg(p); }
+__device__ __forceinline__ int32_t q4_ldro_s8(const int8_t* p) { return static_cast<int32_t>(__ldg(p)); }
+__device__ __forceinline__ float q4_apply_sign_bit(float v, uint32_t mask, int i) {
+  const uint32_t flip = (mask << (31 - i)) & 0x80000000u;
+  return __uint_as_float(__float_as_uint(v) ^ flip);
+}
+__device__ __forceinline__ uint32_t q4_load_sign16_mask(const int8_t* __restrict__ sp, int lane) {
+  if (!sp) return 0u;
+  uint32_t mask = 0u;
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int32_t s = q4_ldro_s8(sp + lane + 32 * i);
+    mask |= (static_cast<uint32_t>(s) >> 31) << i;
+  }
+  return mask;
+}
+__device__ __forceinline__ uint4 q4_transpose4x4_u4(uint4 v, int tig) {
+  const bool p = (tig & 1) != 0;
+  const uint32_t e0 = __shfl_xor_sync(0xffffffffu, p ? v.x : v.y, 1);
+  const uint32_t e1 = __shfl_xor_sync(0xffffffffu, p ? v.z : v.w, 1);
+  const uint32_t a = p ? e0 : v.x;
+  const uint32_t b = p ? v.y : e0;
+  const uint32_t c = p ? e1 : v.z;
+  const uint32_t d = p ? v.w : e1;
+  const bool q = (tig & 2) != 0;
+  const uint32_t f0 = __shfl_xor_sync(0xffffffffu, q ? a : c, 2);
+  const uint32_t f1 = __shfl_xor_sync(0xffffffffu, q ? b : d, 2);
+  return make_uint4(q ? f0 : a, q ? f1 : b, q ? c : f0, q ? d : f1);
+}

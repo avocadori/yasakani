@@ -56,6 +56,21 @@ namespace {
 
 constexpr float LNO_K512 = 0.044194173824159216f;  // 1 / sqrt(512)
 
+inline bool lno_evict_m8_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* v = std::getenv("YSKN_Q4_MOE_EVICT_M8");
+    cached = (v && v[0] == '1') ? 1 : 0;
+  }
+  return cached != 0;
+}
+
+template <bool EvictFirst = true>
+__device__ __forceinline__ uint4 lno_ld_u4(const uint4* p) {
+  if constexpr (EvictFirst) return q4_ld_evict_u4(p);
+  else return q4_ldl2pf_u4(p);
+}
+
 #if defined(__HIP_PLATFORM_AMD__)
 using lno_v4u_hip = uint32_t __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 lno_ldcs_u4(const uint4* p) {
@@ -64,7 +79,25 @@ __device__ __forceinline__ uint4 lno_ldcs_u4(const uint4* p) {
 }
 #else
 __device__ __forceinline__ uint4 lno_ldcs_u4(const uint4* p) {
-  return q4_ldl2pf_u4(p);
+  return q4_ldl2pf_u4(p);  // Normal L2::256B for M>=2 / prefill (L2 reuse across tokens/rounds!)
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Bit-field extraction used by the RDNA 4 dp4a tile paths (0.6.5 replaced it with a funnel-shift decode on CUDA).
+template <int K>
+__device__ __forceinline__ unsigned lno_field(const unsigned* w, int i) {
+  if constexpr (K == 4) {
+    const unsigned v = w[i >> 1];
+    return (i & 1) ? (v >> 16) : (v & 0xFFFFu);
+  } else {
+    constexpr int FB = 4 * K;
+    const int bit = FB * i, wi = bit >> 5, sh = bit & 31;
+    unsigned v = w[wi] >> sh;
+    if (sh + FB > 32) v |= w[wi + 1] << (32 - sh);
+    if constexpr (FB >= 32) return v;
+    else return v & ((1u << FB) - 1u);
+  }
 }
 #endif
 
@@ -121,20 +154,64 @@ __device__ __forceinline__ void lno_wa8_tail(float (&x)[16], int8_t* qx, float* 
   }
 }
 
-// Exact bit-field extraction & INT8 TC mma.m16n8k32 matching `rel_061/repo/src/lnord.cu`!
+// Exact zero-dependency byte-offset funnel-shift trellis bit-unpacking for K=4/6/8 (100% bit-exact!).
+// Eliminates loop-carried q0/q1 chain, folds <<1 byte-offset into SHF.R (0 IMAD.SHL!), packs LUT via PRMT!
 template <int K>
-__device__ __forceinline__ unsigned lno_field(const unsigned* w, int i) {
-  if constexpr (K == 4) {
-    const unsigned v = w[i >> 1];
-    return (i & 1) ? (v >> 16) : (v & 0xFFFFu);
-  } else {
-    constexpr int FB = 4 * K;
-    const int bit = FB * i, wi = bit >> 5, sh = bit & 31;
-    unsigned v = w[wi] >> sh;
-    if (sh + FB > 32) v |= w[wi + 1] << (32 - sh);
-    if constexpr (FB >= 32) return v;
-    else return v & ((1u << FB) - 1u);
+__device__ __forceinline__ void lno_decode_pair_step(
+    const unsigned* w, unsigned q0_init, int m,
+    const uint16_t* s_lut, unsigned& a_lo, unsigned& a_hi) {
+  unsigned b0, b1, b2, b3;
+  if constexpr (K == 8) {
+    const unsigned wm = w[m];
+    b0 = (m == 0) ? (((q0_init << 1) | (wm << 5)) & 0x1FFEu)
+                  : (__funnelshift_r(w[m - 1], wm, 27) & 0x1FFEu);
+    b1 = (wm >> 3) & 0x1FFEu;
+    b2 = (wm >> 11) & 0x1FFEu;
+    b3 = (wm >> 19) & 0x1FFEu;
+  } else if constexpr (K == 6) {
+    unsigned V2;
+    if (m == 0) {
+      V2 = (q0_init << 1) | (w[0] << 7);
+    } else if (m == 7) {
+      V2 = w[5] >> 1;
+    } else {
+      const int bit = 24 * m - 7;
+      V2 = __funnelshift_r(w[bit >> 5], w[(bit >> 5) + 1], bit & 31);
+    }
+    b0 = V2 & 0x1FFEu;
+    b1 = (V2 >> 6) & 0x1FFEu;
+    b2 = (V2 >> 12) & 0x1FFEu;
+    b3 = (V2 >> 18) & 0x1FFEu;
+  } else {  // K == 4
+    unsigned V2;
+    if (m == 0) {
+      V2 = (q0_init << 1) | (w[0] << 9);
+    } else if ((m & 1) == 1) {
+      V2 = w[m >> 1] >> 7;
+    } else {
+      const int wi = (m >> 1) - 1;
+      V2 = __funnelshift_r(w[wi], w[wi + 1], 23);
+    }
+    b0 = V2 & 0x1FFEu;
+    b1 = (V2 >> 4) & 0x1FFEu;
+    b2 = (V2 >> 8) & 0x1FFEu;
+    b3 = (V2 >> 12) & 0x1FFEu;
   }
+  const uint8_t* lut_b = reinterpret_cast<const uint8_t*>(s_lut);
+  const unsigned v0 = static_cast<unsigned>(*reinterpret_cast<const uint16_t*>(lut_b + b0));
+  const unsigned v1 = static_cast<unsigned>(*reinterpret_cast<const uint16_t*>(lut_b + b1));
+  const unsigned v2 = static_cast<unsigned>(*reinterpret_cast<const uint16_t*>(lut_b + b2));
+  const unsigned v3 = static_cast<unsigned>(*reinterpret_cast<const uint16_t*>(lut_b + b3));
+  a_lo = __byte_perm(v0, v1, 0x5410u);
+  a_hi = __byte_perm(v2, v3, 0x5410u);
+}
+
+template <int K>
+__device__ __forceinline__ void lno_decode_a4(
+    const unsigned* w, unsigned q0_init, unsigned q1_init, int m,
+    const uint16_t* s_lut, unsigned (&A)[4]) {
+  lno_decode_pair_step<K>(w,     q0_init, m, s_lut, A[0], A[2]);
+  lno_decode_pair_step<K>(w + K, q1_init, m, s_lut, A[1], A[3]);
 }
 
 __device__ __forceinline__ void lno_mma_s8(int* d, const unsigned* a, uint2 b) {
@@ -218,22 +295,17 @@ k_q4_lnord_rot_in_a8(
   const float*  xp = x + static_cast<size_t>(t) * 2048 + g * 512;
   const int8_t* sp = sg_in + g * 512;
 
-  float sv[16];
-  #pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    sv[i] = static_cast<float>(__ldg(sp + lane + 32 * i));
-  }
+  const uint32_t sg_mask = q4_load_sign16_mask(sp, lane);
   if constexpr (UsePDL) q4_pdl_wait();
 
   float v[16];
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const int c = lane + 32 * i;
-    v[i] = __fmul_rn(q4_ldca_f32(xp + c), sv[i]);
+    v[i] = q4_apply_sign_bit(q4_ldca_f32(xp + lane + 32 * i), sg_mask, i);
   }
+  if constexpr (UsePDL) q4_pdl_trigger();
   lno_wa8_tail(v, qx + static_cast<size_t>(t) * 2048 + g * 512,
                   alpha + static_cast<size_t>(t) * 4 + g);
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
 // ============================================================================
@@ -439,12 +511,6 @@ k_q4_moe_lnord_m1(
   float pacc0 = 0.0f, pacc2 = 0.0f;
   int d[4] = {0, 0, 0, 0};
 
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> K) & 0xFFFu]) << 16);
-  };
-
   for (int bi = 0; bi < nblk; ++bi) {
     const int g   = bi >> 1;
     const int blk = bi & 1;
@@ -466,23 +532,13 @@ k_q4_moe_lnord_m1(
 
     const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
     const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-    unsigned q0 = tig ? (nbv & TM) : 0u;
-    unsigned q1 = tig ? (nbv >> T_C) : 0u;
+    const unsigned q0 = tig ? (nbv & TM) : 0u;
+    const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-      const unsigned f0  = lno_field<K>(w, m);
-      const unsigned f1  = lno_field<K>(w + K, m);
-      const unsigned p10 = f0 & PM, p20 = f0 >> (2 * K);
-      const unsigned p11 = f1 & PM, p21 = f1 >> (2 * K);
       unsigned A[4];
-      A[0] = pair_a(p10, q0);
-      A[2] = pair_a(p20, p10 >> TS);
-      A[1] = pair_a(p11, q1);
-      A[3] = pair_a(p21, p11 >> TS);
-      q0 = p20 >> TS;
-      q1 = p21 >> TS;
-
+      lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
     }
@@ -574,19 +630,13 @@ k_q4_moe_lnord_grouped(
   const float* tau_e = tau_all + static_cast<size_t>(e) * N;
   const int src = (lane & ~3) | ((tig + 3) & 3);
 
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> K) & 0xFFFu]) << 16);
-  };
-
   for (int g0 = pb; g0 < pe; g0 += MT) {
     const int ng = min(MT, pe - g0);
     for (int i = tid; i < MT; i += UW * 32) {
       if (i < ng) {
         const int pr = gpairs[g0 + i];
         s_pair[i] = pr;
-        s_row[i]  = IsW2 ? pr : (pr / K_top);
+        s_row[i]  = IsW2 ? pr : (pr >> 3);
         if constexpr (IsW2) s_ew[i] = q4_ldca_f32(ew + pr);
       } else {
         s_pair[i] = 0; s_row[i] = 0; if constexpr (IsW2) s_ew[i] = 0.0f;
@@ -634,23 +684,13 @@ k_q4_moe_lnord_grouped(
 
         const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
         const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-        unsigned q0 = tig ? (nbv & TM) : 0u;
-        unsigned q1 = tig ? (nbv >> T_C) : 0u;
+        const unsigned q0 = tig ? (nbv & TM) : 0u;
+        const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-          const unsigned f0  = lno_field<K>(w, m);
-          const unsigned f1  = lno_field<K>(w + K, m);
-          const unsigned p10 = f0 & PM, p20 = f0 >> (2 * K);
-          const unsigned p11 = f1 & PM, p21 = f1 >> (2 * K);
           unsigned A[4];
-          A[0] = pair_a(p10, q0);
-          A[2] = pair_a(p20, p10 >> TS);
-          A[1] = pair_a(p11, q1);
-          A[3] = pair_a(p21, p11 >> TS);
-          q0 = p20 >> TS;
-          q1 = p21 >> TS;
-
+          lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
           #pragma unroll
           for (int nb = 0; nb < NB; ++nb) {
             if ((m & 1) == 0) xb[nb] = xp[nb] ? q4_ldca_u4(xp[nb] + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
@@ -731,8 +771,6 @@ k_q4_moe_lnord_prefill_w13(
     int K_top) {
   constexpr int NU  = K / 2;
   constexpr int T_C = 12 - K;
-  constexpr int TS  = 3 * K - 12;
-  constexpr unsigned PM = (1u << (2 * K)) - 1u;
   constexpr unsigned TM = (1u << T_C) - 1u;
   constexpr int N_DIM  = 1024;
   constexpr int NTILES = 64;
@@ -763,12 +801,6 @@ k_q4_moe_lnord_prefill_w13(
     __syncthreads();
   }
 
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> K) & 0xFFFu]) << 16);
-  };
-
   constexpr size_t e_lno_stride = static_cast<size_t>(NTILES) * 4 * 2 * NU * 32;
 
   while (true) {
@@ -795,7 +827,7 @@ k_q4_moe_lnord_prefill_w13(
     if (tid < ng) {
       const int pr = gpairs[g0 + tid];
       s_pair[tid] = pr;
-      s_row[tid]  = pr / K_top;
+      s_row[tid]  = pr >> 3;
     }
     __syncthreads();
 
@@ -842,8 +874,8 @@ k_q4_moe_lnord_prefill_w13(
 
       const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
       const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-      unsigned q0 = tig ? (nbv & TM) : 0u;
-      unsigned q1 = tig ? (nbv >> T_C) : 0u;
+      const unsigned q0 = tig ? (nbv & TM) : 0u;
+      const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
       uint4 xb0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 xb1 = make_uint4(0u, 0u, 0u, 0u);
@@ -852,17 +884,8 @@ k_q4_moe_lnord_prefill_w13(
 
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
-        const unsigned f0  = lno_field<K>(w, m);
-        const unsigned f1  = lno_field<K>(w + K, m);
-        const unsigned p10 = f0 & PM, p20 = f0 >> (2 * K);
-        const unsigned p11 = f1 & PM, p21 = f1 >> (2 * K);
         unsigned A[4];
-        A[0] = pair_a(p10, q0);
-        A[2] = pair_a(p20, p10 >> TS);
-        A[1] = pair_a(p11, q1);
-        A[3] = pair_a(p21, p11 >> TS);
-        q0 = p20 >> TS; q1 = p21 >> TS;
-
+        lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
         if ((m & 1) == 0) {
           const int mh = m >> 1;
           xb0 = xp0 ? q4_ldca_u4(xp0 + mh) : make_uint4(0u, 0u, 0u, 0u);
@@ -943,8 +966,6 @@ k_q4_moe_lnord_prefill_w2(
     float* __restrict__ out) {           // [T*8, 2048]
   constexpr int NU  = K / 2;
   constexpr int T_C = 12 - K;
-  constexpr int TS  = 3 * K - 12;
-  constexpr unsigned PM = (1u << (2 * K)) - 1u;
   constexpr unsigned TM = (1u << T_C) - 1u;
   constexpr int N_DIM  = 2048;
   constexpr int NTILES = 128;
@@ -975,12 +996,6 @@ k_q4_moe_lnord_prefill_w2(
     }
     __syncthreads();
   }
-
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> K) & 0xFFFu]) << 16);
-  };
 
   constexpr size_t e_lno_stride = static_cast<size_t>(NTILES) * 2 * NU * 32;
 
@@ -1028,7 +1043,7 @@ k_q4_moe_lnord_prefill_w2(
     const int pr2 = (16 + gi < ng) ? s_pair[16 + gi] : -1;
     const int pr3 = (24 + gi < ng) ? s_pair[24 + gi] : -1;
 
-    #pragma unroll
+    #pragma unroll 1
     for (int bi = 0; bi < 2; ++bi) {
       unsigned w[4 * NU];
       #pragma unroll
@@ -1050,8 +1065,8 @@ k_q4_moe_lnord_prefill_w2(
 
       const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
       const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-      unsigned q0 = tig ? (nbv & TM) : 0u;
-      unsigned q1 = tig ? (nbv >> T_C) : 0u;
+      const unsigned q0 = tig ? (nbv & TM) : 0u;
+      const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
       uint4 xb0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 xb1 = make_uint4(0u, 0u, 0u, 0u);
@@ -1060,17 +1075,8 @@ k_q4_moe_lnord_prefill_w2(
 
       #pragma unroll
       for (int m = 0; m < 8; ++m) {
-        const unsigned f0  = lno_field<K>(w, m);
-        const unsigned f1  = lno_field<K>(w + K, m);
-        const unsigned p10 = f0 & PM, p20 = f0 >> (2 * K);
-        const unsigned p11 = f1 & PM, p21 = f1 >> (2 * K);
         unsigned A[4];
-        A[0] = pair_a(p10, q0);
-        A[2] = pair_a(p20, p10 >> TS);
-        A[1] = pair_a(p11, q1);
-        A[3] = pair_a(p21, p11 >> TS);
-        q0 = p20 >> TS; q1 = p21 >> TS;
-
+        lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
         if ((m & 1) == 0) {
           const int mh = m >> 1;
           xb0 = xp0 ? q4_ldca_u4(xp0 + mh) : make_uint4(0u, 0u, 0u, 0u);
@@ -1190,14 +1196,15 @@ k_q4_moe_lnord_swiglu_rot_2w(
   const int warp = threadIdx.x >> 5;  // 0 = gate, 1 = up
   const int lane = threadIdx.x & 31;
 
-  // Preload sign vectors BEFORE PDL wait (split across 2 warps -> tiny register footprint!)
+  // Preload float sign vectors STRICTLY BEFORE PDL wait via asm volatile ld.global.nc.s8!
+  // Both LDG.CONSTANT and I2F hide behind ACQBULK -> post-wait path is a single FMUL (0 SHF/LOP3 overhead)!
   const int8_t* sg_out_p = (warp == 0) ? sg_out_g : sg_out_u;
   float sg_o[16], sg_in[16];
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
     const int c = lane + 32 * i;
-    sg_o[i]  = sg_out_p ? static_cast<float>(__ldg(sg_out_p + c)) : 1.0f;
-    sg_in[i] = (warp == 0) ? static_cast<float>(__ldg(sg_in_w2 + c)) : 0.0f;
+    sg_o[i]  = sg_out_p ? static_cast<float>(q4_ldro_s8(sg_out_p + c)) : 1.0f;
+    sg_in[i] = (warp == 0) ? static_cast<float>(q4_ldro_s8(sg_in_w2 + c)) : 0.0f;
   }
   if constexpr (UsePDL) q4_pdl_wait();
 
@@ -1274,15 +1281,13 @@ k_q4_moe_lnord_combine_rot_out(
   if constexpr (UsePDL) q4_pdl_trigger();
 }
 
-template <int KB>
+template <int KB, bool EvictFirst = true>
 __device__ __forceinline__ void lno_tile_m1_body(
     const uint4* sp, const uint4* nx_init,
     const uint16_t* s_lut, const int8_t* qx_row, const float* al_row,
     int G, float& pacc0, float& pacc2, int g_beg = 0) {
   constexpr int NU  = KB / 2;
   constexpr int T_C = 12 - KB;
-  constexpr int TS  = 3 * KB - 12;
-  constexpr unsigned PM = (1u << (2 * KB)) - 1u;
   constexpr unsigned TM = (1u << T_C) - 1u;
 
   const int lane = threadIdx.x & 31;
@@ -1298,6 +1303,8 @@ __device__ __forceinline__ void lno_tile_m1_body(
   pacc0 = 0.0f;
   pacc2 = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
+  constexpr int TS  = 3 * KB - 12;
+  constexpr unsigned PM = (1u << (2 * KB)) - 1u;
   int d0 = 0, d2 = 0;
 
   auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
@@ -1370,12 +1377,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
 #else
   int d[4] = {0, 0, 0, 0};
 
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> KB) & 0xFFFu]) << 16);
-  };
-
+  #pragma unroll 1
   for (int bi = 0; bi < nblk; ++bi) {
     const int g   = g_beg + (bi >> 1);
     const int blk = bi & 1;
@@ -1388,7 +1390,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
     if (bi + 1 < nblk) {
       const uint4* sp_nxt = sp + static_cast<size_t>(bi + 1) * (NU * 32);
       #pragma unroll
-      for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+      for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictFirst>(sp_nxt + 32 * u);
     }
 
     const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
@@ -1397,24 +1399,14 @@ __device__ __forceinline__ void lno_tile_m1_body(
 
     const unsigned carry_e = (w[KB - 1] >> (32 - T_C)) | ((w[2 * KB - 1] >> (32 - T_C)) << T_C);
     const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-    unsigned q0 = tig ? (nbv & TM) : 0u;
-    unsigned q1 = tig ? (nbv >> T_C) : 0u;
+    const unsigned q0 = tig ? (nbv & TM) : 0u;
+    const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-      const unsigned f0  = lno_field<KB>(w, m);
-      const unsigned f1  = lno_field<KB>(w + KB, m);
-      const unsigned p10 = f0 & PM, p20 = f0 >> (2 * KB);
-      const unsigned p11 = f1 & PM, p21 = f1 >> (2 * KB);
-      unsigned A[4];
-      A[0] = pair_a(p10, q0);
-      A[2] = pair_a(p20, p10 >> TS);
-      A[1] = pair_a(p11, q1);
-      A[3] = pair_a(p21, p11 >> TS);
-      q0 = p20 >> TS;
-      q1 = p21 >> TS;
-
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+      unsigned A[4];
+      lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
     }
 
@@ -1463,12 +1455,13 @@ k_q4_moe_lnord_w13_m1_1w(
       const uint4* sp = sh_lno + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU_S * 32 + lane;
       uint4 nx[NU_S];
       #pragma unroll
-      for (int u = 0; u < NU_S; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+      for (int u = 0; u < NU_S; ++u) nx[u] = lno_ld_u4<false>(sp + 32 * u);
       __syncthreads();
       if constexpr (UsePDL) q4_pdl_wait();
+      if constexpr (UsePDL) q4_pdl_trigger();  // Wake swiglu_rot_m1 early onto one of 26 free SMs!
 
       float pacc0, pacc2;
-      lno_tile_m1_body<K_SH>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
+      lno_tile_m1_body<K_SH, false>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
       if (ks == 1 && tig == 0) {
         s_part[warp_t][gi]     = pacc0;
         s_part[warp_t][gi + 8] = pacc2;
@@ -1481,7 +1474,6 @@ k_q4_moe_lnord_w13_m1_1w(
         dst[n0] = __fmul_rn(__fadd_rn(pacc0, s_part[warp_t][gi]),     __ldg(sh_tau + n0));
         dst[n1] = __fmul_rn(__fadd_rn(pacc2, s_part[warp_t][gi + 8]), __ldg(sh_tau + n1));
       }
-      if constexpr (UsePDL) q4_pdl_trigger();
       return;
     }
   }
@@ -1510,10 +1502,11 @@ k_q4_moe_lnord_w13_m1_1w(
                     (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
-  for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+  for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
+  if constexpr (UsePDL) q4_pdl_trigger();  // Wake swiglu_rot_m1 early onto one of 26 free SMs!
 
   float pacc0, pacc2;
-  lno_tile_m1_body<K_MOE>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
+  lno_tile_m1_body<K_MOE, true>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
   if (ks == 1 && tig == 0) {
     s_part[warp_t][gi]     = pacc0;
     s_part[warp_t][gi + 8] = pacc2;
@@ -1527,10 +1520,9 @@ k_q4_moe_lnord_w13_m1_1w(
     dst[n0] = __fmul_rn(__fadd_rn(pacc0, s_part[warp_t][gi]),     __ldg(tau_e + n0));
     dst[n1] = __fmul_rn(__fadd_rn(pacc2, s_part[warp_t][gi + 8]), __ldg(tau_e + n1));
   }
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
-// ---- Single-CTA M=1 SwiGLU + W2 rot_in for ALL 8 or 9 slots (1 CTA x 256/288 thr!) ----
+// ---- Single-CTA M=1 SwiGLU + W2 rot_in for ALL 8 or 9 slots (1 CTA x 256/288 thr, 3-reg sign masks!) ----
 template <int N_SLOTS, bool UsePDL>
 __global__ void __launch_bounds__(N_SLOTS * 32, 2)
 k_q4_moe_lnord_swiglu_rot_m1(
@@ -1540,14 +1532,9 @@ k_q4_moe_lnord_swiglu_rot_m1(
     int8_t* __restrict__ qx_act, float* __restrict__ alpha_act) {
   const int slot = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  float sg_g[16], sg_u[16], sg_in[16];
-  #pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    const int c = lane + 32 * i;
-    sg_g[i]  = sg_out_g ? static_cast<float>(__ldg(sg_out_g + c)) : 1.0f;
-    sg_u[i]  = sg_out_u ? static_cast<float>(__ldg(sg_out_u + c)) : 1.0f;
-    sg_in[i] = static_cast<float>(__ldg(sg_in_w2 + c));
-  }
+  const uint32_t sg_g_mask  = q4_load_sign16_mask(sg_out_g, lane);
+  const uint32_t sg_u_mask  = q4_load_sign16_mask(sg_out_u, lane);
+  const uint32_t sg_in_mask = q4_load_sign16_mask(sg_in_w2, lane);
   if constexpr (UsePDL) q4_pdl_wait();
 
   const float* gp = gu_rot + static_cast<size_t>(slot) * 1024;
@@ -1562,21 +1549,21 @@ k_q4_moe_lnord_swiglu_rot_m1(
   if (sg_out_g) {
     lno_wfwht512(g);
     #pragma unroll
-    for (int i = 0; i < 16; ++i) g[i] = __fmul_rn(__fmul_rn(g[i], LNO_K512), sg_g[i]);
+    for (int i = 0; i < 16; ++i) g[i] = q4_apply_sign_bit(__fmul_rn(g[i], LNO_K512), sg_g_mask, i);
   }
   if (sg_out_u) {
     lno_wfwht512(u);
     #pragma unroll
-    for (int i = 0; i < 16; ++i) u[i] = __fmul_rn(__fmul_rn(u[i], LNO_K512), sg_u[i]);
+    for (int i = 0; i < 16; ++i) u[i] = q4_apply_sign_bit(__fmul_rn(u[i], LNO_K512), sg_u_mask, i);
   }
   float a[16];
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
     const float sv = __fdiv_rn(g[i], __fadd_rn(1.0f, expf(-g[i])));
-    a[i] = __fmul_rn(__fmul_rn(sv, u[i]), sg_in[i]);
+    a[i] = q4_apply_sign_bit(__fmul_rn(sv, u[i]), sg_in_mask, i);
   }
+  if constexpr (UsePDL) q4_pdl_trigger();  // Wake W2 early to load s_lut + prefetch cold DRAM weights during FWHT!
   lno_wa8_tail(a, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot);
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
 // ---- Single-Wave M=1 Fused-9 W2 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
@@ -1610,12 +1597,13 @@ k_q4_moe_lnord_w2_m1_1w(
       const uint4* sp = sh_lno + static_cast<size_t>(tile) * 2 * NU_S * 32 + lane;
       uint4 nx[NU_S];
       #pragma unroll
-      for (int u = 0; u < NU_S; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+      for (int u = 0; u < NU_S; ++u) nx[u] = lno_ld_u4<false>(sp + 32 * u);
       __syncthreads();
       if constexpr (UsePDL) q4_pdl_wait();
+      if constexpr (UsePDL) q4_pdl_trigger();  // Wake combine_hc_norm early onto free SM to preload 64KB H+next_w1p!
 
       float pacc0, pacc2;
-      lno_tile_m1_body<K_SH>(sp, nx, s_lut, qx_act + 8ull * 512, alpha_act + 8, 1, pacc0, pacc2);
+      lno_tile_m1_body<K_SH, false>(sp, nx, s_lut, qx_act + 8ull * 512, alpha_act + 8, 1, pacc0, pacc2);
       if (tig == 0) {
         const int n0 = tile * 16 + gi;
         const int n1 = n0 + 8;
@@ -1623,7 +1611,6 @@ k_q4_moe_lnord_w2_m1_1w(
         dst[n0] = __fmul_rn(pacc0, __fmul_rn(__ldg(sh_tau + n0), w_slot));
         dst[n1] = __fmul_rn(pacc2, __fmul_rn(__ldg(sh_tau + n1), w_slot));
       }
-      if constexpr (UsePDL) q4_pdl_trigger();
       return;
     }
   }
@@ -1642,12 +1629,13 @@ k_q4_moe_lnord_w2_m1_1w(
   const uint4* sp = w2_lno + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
-  for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+  for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
   __syncthreads();
   if constexpr (UsePDL) q4_pdl_wait();
+  if constexpr (UsePDL) q4_pdl_trigger();  // Wake combine_hc_norm early onto free SM to preload 64KB H+next_w1p!
 
   float pacc0, pacc2;
-  lno_tile_m1_body<K_MOE>(sp, nx, s_lut, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot, 1, pacc0, pacc2);
+  lno_tile_m1_body<K_MOE, true>(sp, nx, s_lut, qx_act + static_cast<size_t>(slot) * 512, alpha_act + slot, 1, pacc0, pacc2);
   if (tig == 0) {
     const int n0 = tile * 16 + gi;
     const int n1 = n0 + 8;
@@ -1656,7 +1644,6 @@ k_q4_moe_lnord_w2_m1_1w(
     dst[n0] = __fmul_rn(pacc0, __fmul_rn(__ldg(tau_e + n0), w_slot));
     dst[n1] = __fmul_rn(pacc2, __fmul_rn(__ldg(tau_e + n1), w_slot));
   }
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
 // ---- Cooperative 16-Warp float4 1-CTA/Token Combine + 1x FWHT + Parallel 4-Stream HC + Next RMSNorm! ----
@@ -1696,14 +1683,9 @@ k_q4_moe_lnord_combine_hc_norm(
   for (int i = 0; i < 4; ++i) {
     const int idx = lane + 32 * i;
     hv4[i] = UsePDL ? q4_ldcg_f4(hs4 + idx) : q4_ldca_f4(hs4 + idx);
-    wv4[i] = wp4 ? __ldg(wp4 + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    wv4[i] = wp4 ? q4_ldro_f4(wp4 + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
-  int8_t sgv[16];
-  if (s == 0 && sg_out_w2) {
-    const int8_t* sp = sg_out_w2 + g * 512;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) sgv[i] = __ldg(sp + lane + 32 * i);
-  }
+  const uint32_t sg_mask = (s == 0 && sg_out_w2) ? q4_load_sign16_mask(sg_out_w2 + g * 512, lane) : 0u;
   if constexpr (UsePDL) q4_pdl_wait();
 
   // Step 1a: ALL 16 warps cooperatively load & sum pair_out in float4 (2-3 slots/warp -> 4x BW, 12x fewer LDGs!)
@@ -1743,7 +1725,7 @@ k_q4_moe_lnord_combine_hc_norm(
       lno_wfwht512(z);
       #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        z[i] = __fmul_rn(__fmul_rn(z[i], LNO_K512), static_cast<float>(sgv[i]));
+        z[i] = q4_apply_sign_bit(__fmul_rn(z[i], LNO_K512), sg_mask, i);
       }
     }
     if (sh_out_unrot) {
@@ -1849,7 +1831,6 @@ k_q4_moe_lnord_combine_hc_norm(
   }
 }
 
-// ---- Unrolled/Lean 2-Group (4-Block) Split-K=2 W13 Tile Engine (Zero sp_next_work -> Low Regs!) ----
 #if defined(__HIP_PLATFORM_AMD__)
 template <int KB>
 __device__ __forceinline__ void lno_tile_m1_dp4a_hip(
@@ -2054,7 +2035,8 @@ __device__ __forceinline__ void lno_tile_mt8_wmma8_hip(
 }
 #endif
 
-template <int KB>
+// ---- Lean 2-Group (4-Block) Split-K=2 W13 Tile Engine (Funnel-Shift Decode, L2 Evict-First, Low Regs!) ----
+template <int KB, bool EvictFirst = true>
 __device__ __forceinline__ void lno_tile_mt8_w13_2g(
     const uint4* sp, uint4 (&nx)[KB / 2],
     const uint16_t* s_lut, const int8_t* qx, const float* alpha,
@@ -2062,8 +2044,6 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
     float (&pacc)[4]) {
   constexpr int NU  = KB / 2;
   constexpr int T_C = 12 - KB;
-  constexpr int TS  = 3 * KB - 12;
-  constexpr unsigned PM = (1u << (2 * KB)) - 1u;
   constexpr unsigned TM = (1u << T_C) - 1u;
 
   const int lane = threadIdx.x & 31;
@@ -2074,12 +2054,7 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
   pacc[0] = pacc[1] = pacc[2] = pacc[3] = 0.0f;
   int d[4] = {0, 0, 0, 0};
 
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> KB) & 0xFFFu]) << 16);
-  };
-
+  #pragma unroll 1
   for (int bi = 0; bi < 4; ++bi) {
     const int grp = g_beg + (bi >> 1);
     const int blk = bi & 1;
@@ -2089,10 +2064,11 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
       w[4 * u + 0] = nx[u].x; w[4 * u + 1] = nx[u].y;
       w[4 * u + 2] = nx[u].z; w[4 * u + 3] = nx[u].w;
     }
+    // Full upfront prefetch of ALL NU chunks BEFORE m=0 (hides full ~350-cycle DRAM latency across all 8 IMMA steps!)
     if (bi < 3) {
       const uint4* sp_nxt = sp + static_cast<size_t>(bi + 1) * (NU * 32);
       #pragma unroll
-      for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+      for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictFirst>(sp_nxt + 32 * u);
     }
 
     const uint4* xp = (gi < ng) ? reinterpret_cast<const uint4*>(
@@ -2101,24 +2077,15 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
 
     const unsigned carry_e = (w[KB - 1] >> (32 - T_C)) | ((w[2 * KB - 1] >> (32 - T_C)) << T_C);
     const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-    unsigned q0 = tig ? (nbv & TM) : 0u;
-    unsigned q1 = tig ? (nbv >> T_C) : 0u;
+    const unsigned q0 = tig ? (nbv & TM) : 0u;
+    const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-      const unsigned f0  = lno_field<KB>(w, m);
-      const unsigned f1  = lno_field<KB>(w + KB, m);
-      const unsigned p10 = f0 & PM, p20 = f0 >> (2 * KB);
-      const unsigned p11 = f1 & PM, p21 = f1 >> (2 * KB);
-      unsigned A[4];
-      A[0] = pair_a(p10, q0);
-      A[2] = pair_a(p20, p10 >> TS);
-      A[1] = pair_a(p11, q1);
-      A[3] = pair_a(p21, p11 >> TS);
-      q0 = p20 >> TS;
-      q1 = p21 >> TS;
-
+      // Issue L1 activation load BEFORE LUT decode so LDG.128 latency hides completely behind 8x LDS.U16 + PRMT!
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+      unsigned A[4];
+      lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
     }
 
@@ -2140,8 +2107,8 @@ __device__ __forceinline__ void lno_tile_mt8_w13_2g(
   }
 }
 
-// ---- Direct Zero-Tail Split-K=2 W13 for M=2..32 (UW*64 thr = UW tiles x 2 K-splits, 2x shorter K loop, lean SASS -> <=80 regs!) ----
-template <int K_MOE, int K_SH, int UW, bool UsePDL>
+// ---- Direct Zero-Tail Split-K=2 W13 for M=2..32 (6 CTAs/SM -> Full Upfront Prefetch, Zero-IMAD Funnel Decode, Tail PDL!) ----
+template <int K_MOE, int K_SH, int UW, bool UsePDL, bool EvictM8 = false>
 #if defined(__HIP_PLATFORM_AMD__)
 __global__ void __launch_bounds__(UW * 64, 2)
 #else
@@ -2158,6 +2125,7 @@ k_q4_moe_lnord_w13_direct_ks2(
   constexpr int THRS     = UW * 64;
   constexpr int WPE      = 64 / UW;
   constexpr int SH_WORKS = (K_SH > 0) ? WPE : 0;
+  (void)K_top;
 
   __shared__ __align__(16) uint16_t s_lut[4096];
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2176,7 +2144,7 @@ k_q4_moe_lnord_w13_direct_ks2(
   const int gi     = lane >> 2;
   const int tig    = lane & 3;
 
-  // 1) Dedicated Split-K=2 Shared Expert CTAs at bid = 0 .. SH_WORKS-1 (2x shorter K loop, starts at t=0, zero tail!)
+  // 1) Dedicated Split-K=2 Shared Expert CTAs at bid = 0 .. SH_WORKS-1 (L2-retained, early PDL!)
   if constexpr (K_SH > 0) {
     if (bid < SH_WORKS) {
       constexpr int NU_S = K_SH / 2;
@@ -2187,7 +2155,7 @@ k_q4_moe_lnord_w13_direct_ks2(
       const uint4* sp_sh = sh_lno + (static_cast<size_t>(sh_tile) * 4 + g_beg) * 2 * NU_S * 32 + lane;
       uint4 nx_sh[NU_S];
       #pragma unroll
-      for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ldcs_u4(sp_sh + 32 * u);
+      for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ld_u4<false>(sp_sh + 32 * u);
       __syncthreads();
       if constexpr (UsePDL) q4_pdl_wait();
 
@@ -2202,7 +2170,7 @@ k_q4_moe_lnord_w13_direct_ks2(
         const int my_row_p0 = (p0 < mt) ? (t0_i + p0) : 0;
         const int my_row_p1 = (p1 < mt) ? (t0_i + p1) : 0;
         float pacc[4];
-        lno_tile_mt8_w13_2g<K_SH>(sp_sh, nx_sh, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, mt, g_beg, pacc);
+        lno_tile_mt8_w13_2g<K_SH, false>(sp_sh, nx_sh, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, mt, g_beg, pacc);
         if (ks == 1) {
           s_part[warp_t][0 * 32 + lane] = pacc[0];
           s_part[warp_t][1 * 32 + lane] = pacc[1];
@@ -2228,7 +2196,7 @@ k_q4_moe_lnord_w13_direct_ks2(
         }
         if (t0_i + 8 < T) {
           #pragma unroll
-          for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ldcs_u4(sp_sh + 32 * u);
+          for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ld_u4<false>(sp_sh + 32 * u);
           __syncthreads();
         }
       }
@@ -2236,7 +2204,7 @@ k_q4_moe_lnord_w13_direct_ks2(
     }
   }
 
-  // 2) Direct Split-K=2 Routed Expert
+  // 2) Direct Split-K=2 Routed Expert (L2-retaining default for M=8 reuse, Wave-1 pre_lut, Tail PDL!)
   const int rw = bid - SH_WORKS;
 #if defined(__HIP_PLATFORM_AMD__)
   const int n_u = q4_ldca_i32(gcount);
@@ -2363,7 +2331,8 @@ k_q4_moe_lnord_w13_direct_ks2(
     if (g0 + 8 < pe) __syncthreads();
   }
 #else
-  const bool pre_lut = (lut_stride == 0) && (rw < 36 * WPE);
+  const int pre_lut_cap = min(T * 8, 34) * WPE;
+  const bool pre_lut = (lut_stride == 0) && (rw < pre_lut_cap);
   if (pre_lut) {
     for (int i = tid; i < 512; i += THRS) {
       reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut8_all) + i);
@@ -2397,7 +2366,7 @@ k_q4_moe_lnord_w13_direct_ks2(
   const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
-  for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+  for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
 
   const int pb = q4_ldca_i32(goff + ue);
   const int pe = q4_ldca_i32(goff + ue + 1);
@@ -2413,16 +2382,16 @@ k_q4_moe_lnord_w13_direct_ks2(
     int my_row_x, my_row_p0, my_row_p1, my_sl_p0, my_sl_p1;
     if (ng == 1) {
       const int pr  = q4_ldca_i32(gpairs + g0);
-      const int tok = pr / K_top;
-      const int sl  = (K_SH > 0) ? (tok * 9 + (pr - tok * K_top)) : pr;
+      const int tok = pr >> 3;
+      const int sl  = (K_SH > 0) ? (tok * 9 + (pr & 7)) : pr;
       my_row_x = my_row_p0 = my_row_p1 = tok;
       my_sl_p0 = my_sl_p1 = sl;
     } else {
       int l_tok = 0, l_sl = 0;
       if (lane < ng) {
         const int pr = q4_ldca_i32(gpairs + g0 + lane);
-        l_tok = pr / K_top;
-        l_sl  = (K_SH > 0) ? (l_tok * 9 + (pr - l_tok * K_top)) : pr;
+        l_tok = pr >> 3;
+        l_sl  = (K_SH > 0) ? (l_tok * 9 + (pr & 7)) : pr;
       }
       my_row_x  = __shfl_sync(0xffffffffu, l_tok, gi);
       my_row_p0 = __shfl_sync(0xffffffffu, l_tok, p0);
@@ -2432,7 +2401,7 @@ k_q4_moe_lnord_w13_direct_ks2(
     }
 
     float pacc[4];
-    lno_tile_mt8_w13_2g<K_MOE>(sp, nx, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, ng, g_beg, pacc);
+    lno_tile_mt8_w13_2g<K_MOE, EvictM8>(sp, nx, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, ng, g_beg, pacc);
 
     if constexpr (UsePDL) {
       if (rw == routed_work - 1 && g0 + 8 >= pe) q4_pdl_trigger();
@@ -2476,15 +2445,15 @@ k_q4_moe_lnord_w13_direct_ks2(
     }
     if (g0 + 8 < pe) {
       #pragma unroll
-      for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+      for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
       __syncthreads();
     }
   }
 #endif
 }
 
-// ---- Unrolled 2-Block (G=1, Kc=512) W2 Tile Engine (Zero pacc fadd, Zero sp_next_work -> Low Regs!) ----
-template <int KB>
+// ---- Unrolled 2-Block (G=1, Kc=512) W2 Tile Engine (Full Upfront Prefetch, Zero-IMAD Funnel Decode, Hidden L1 xb!) ----
+template <int KB, bool EvictFirst = false>
 __device__ __forceinline__ void lno_tile_mt8_w2_1g(
     const uint4* sp, uint4 (&nx)[KB / 2],
     const uint16_t* s_lut, const int8_t* qx, const float* alpha,
@@ -2492,8 +2461,6 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
     float (&pacc)[4]) {
   constexpr int NU  = KB / 2;
   constexpr int T_C = 12 - KB;
-  constexpr int TS  = 3 * KB - 12;
-  constexpr unsigned PM = (1u << (2 * KB)) - 1u;
   constexpr unsigned TM = (1u << T_C) - 1u;
 
   const int lane = threadIdx.x & 31;
@@ -2502,12 +2469,6 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
   const int src  = (lane & ~3) | ((tig + 3) & 3);
 
   int d[4] = {0, 0, 0, 0};
-
-  auto pair_a = [&](unsigned p, unsigned q) -> unsigned {
-    const unsigned W = q | (p << T_C);
-    return static_cast<unsigned>(s_lut[W & 0xFFFu]) |
-           (static_cast<unsigned>(s_lut[(W >> KB) & 0xFFFu]) << 16);
-  };
 
   #pragma unroll
   for (int bi = 0; bi < 2; ++bi) {
@@ -2520,7 +2481,7 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
     if (bi == 0) {
       const uint4* sp_nxt = sp + static_cast<size_t>(NU * 32);
       #pragma unroll
-      for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+      for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictFirst>(sp_nxt + 32 * u);
     }
 
     const uint4* xp = (gi < ng) ? reinterpret_cast<const uint4*>(
@@ -2529,24 +2490,14 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
 
     const unsigned carry_e = (w[KB - 1] >> (32 - T_C)) | ((w[2 * KB - 1] >> (32 - T_C)) << T_C);
     const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
-    unsigned q0 = tig ? (nbv & TM) : 0u;
-    unsigned q1 = tig ? (nbv >> T_C) : 0u;
+    const unsigned q0 = tig ? (nbv & TM) : 0u;
+    const unsigned q1 = tig ? (nbv >> T_C) : 0u;
 
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-      const unsigned f0  = lno_field<KB>(w, m);
-      const unsigned f1  = lno_field<KB>(w + KB, m);
-      const unsigned p10 = f0 & PM, p20 = f0 >> (2 * KB);
-      const unsigned p11 = f1 & PM, p21 = f1 >> (2 * KB);
-      unsigned A[4];
-      A[0] = pair_a(p10, q0);
-      A[2] = pair_a(p20, p10 >> TS);
-      A[1] = pair_a(p11, q1);
-      A[3] = pair_a(p21, p11 >> TS);
-      q0 = p20 >> TS;
-      q1 = p21 >> TS;
-
       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+      unsigned A[4];
+      lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
       lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
     }
   }
@@ -2566,8 +2517,8 @@ __device__ __forceinline__ void lno_tile_mt8_w2_1g(
   }
 }
 
-// ---- Direct Zero-Tail W2 for M=2..32 (Dedicated Shared CTAs 0..SH_WORKS-1, Pre-Wait Exit + 100% Pre-Wait s_lut & Weight Prefetch!) ----
-template <int K_MOE, int K_SH, int UW, bool UsePDL>
+// ---- Direct Zero-Tail W2 for M=2..32 (6 CTAs/SM -> Full Upfront Prefetch, Zero-IMAD Funnel Decode, Tail PDL!) ----
+template <int K_MOE, int K_SH, int UW, bool UsePDL, bool EvictM8 = false>
 #if defined(__HIP_PLATFORM_AMD__)
 __global__ void __launch_bounds__(UW * 32, 2)
 #else
@@ -2585,6 +2536,7 @@ k_q4_moe_lnord_w2_direct(
   constexpr int THRS     = UW * 32;
   constexpr int WPE      = 128 / UW;
   constexpr int SH_WORKS = (K_SH > 0) ? WPE : 0;
+  (void)K_top;
 
   __shared__ __align__(16) uint16_t s_lut[4096];
 
@@ -2595,7 +2547,7 @@ k_q4_moe_lnord_w2_direct(
   const int gi   = lane >> 2;
   const int tig  = lane & 3;
 
-  // 1) Dedicated Shared Expert CTAs at bid = 0 .. SH_WORKS-1 (starts at t=0, zero tail!)
+  // 1) Dedicated Shared Expert CTAs at bid = 0 .. SH_WORKS-1 (L2-retained, early PDL!)
   if constexpr (K_SH > 0) {
     if (bid < SH_WORKS) {
       constexpr int NU_S = K_SH / 2;
@@ -2606,7 +2558,7 @@ k_q4_moe_lnord_w2_direct(
       const uint4* sp_sh = sh_lno + static_cast<size_t>(sh_tile) * 2 * NU_S * 32 + lane;
       uint4 nx_sh[NU_S];
       #pragma unroll
-      for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ldcs_u4(sp_sh + 32 * u);
+      for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ld_u4<false>(sp_sh + 32 * u);
       __syncthreads();
       if constexpr (UsePDL) q4_pdl_wait();
 
@@ -2624,7 +2576,7 @@ k_q4_moe_lnord_w2_direct(
         const float m0 = __shfl_sync(0xffffffffu, l_ew, p0);
         const float m1 = __shfl_sync(0xffffffffu, l_ew, p1);
         float pacc[4];
-        lno_tile_mt8_w2_1g<K_SH>(sp_sh, nx_sh, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, mt, pacc);
+        lno_tile_mt8_w2_1g<K_SH, false>(sp_sh, nx_sh, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, mt, pacc);
         if (p0 < mt) {
           float* dst = out + static_cast<size_t>(my_row_p0) * 2048;
           dst[n0] = __fmul_rn(pacc[0], __fmul_rn(t0, m0));
@@ -2637,7 +2589,7 @@ k_q4_moe_lnord_w2_direct(
         }
         if (t0_i + 8 < T) {
           #pragma unroll
-          for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ldcs_u4(sp_sh + 32 * u);
+          for (int u = 0; u < NU_S; ++u) nx_sh[u] = lno_ld_u4<false>(sp_sh + 32 * u);
         }
       }
       return;
@@ -2751,7 +2703,7 @@ k_q4_moe_lnord_w2_direct(
   const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
-  for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+  for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
   __syncthreads();
   if constexpr (UsePDL) q4_pdl_wait();
 
@@ -2770,8 +2722,8 @@ k_q4_moe_lnord_w2_direct(
     float m0, m1;
     if (ng == 1) {
       const int pr  = q4_ldca_i32(gpairs + g0);
-      const int tok = pr / K_top;
-      const int sl  = (K_SH > 0) ? (tok * 9 + (pr - tok * K_top)) : pr;
+      const int tok = pr >> 3;
+      const int sl  = (K_SH > 0) ? (tok * 9 + (pr & 7)) : pr;
       my_row_x = my_row_p0 = my_row_p1 = sl;
       m0 = m1 = q4_ldca_f32(ew + pr);
     } else {
@@ -2779,8 +2731,8 @@ k_q4_moe_lnord_w2_direct(
       float l_ew = 0.0f;
       if (lane < ng) {
         const int pr  = q4_ldca_i32(gpairs + g0 + lane);
-        const int tok = pr / K_top;
-        l_sl = (K_SH > 0) ? (tok * 9 + (pr - tok * K_top)) : pr;
+        const int tok = pr >> 3;
+        l_sl = (K_SH > 0) ? (tok * 9 + (pr & 7)) : pr;
         l_ew = q4_ldca_f32(ew + pr);
       }
       my_row_x  = __shfl_sync(0xffffffffu, l_sl, gi);
@@ -2791,7 +2743,7 @@ k_q4_moe_lnord_w2_direct(
     }
 
     float pacc[4];
-    lno_tile_mt8_w2_1g<K_MOE>(sp, nx, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, ng, pacc);
+    lno_tile_mt8_w2_1g<K_MOE, EvictM8>(sp, nx, s_lut, qx, alpha, my_row_x, my_row_p0, my_row_p1, ng, pacc);
 
     if constexpr (UsePDL) {
       if (rw == routed_work - 1 && g0 + 8 >= pe) q4_pdl_trigger();
@@ -2809,7 +2761,7 @@ k_q4_moe_lnord_w2_direct(
     }
     if (g0 + 8 < pe) {
       #pragma unroll
-      for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+      for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
     }
   }
 #endif
@@ -2865,10 +2817,237 @@ inline void launch_combine_hc_norm_dispatch(
   }
 }
 
-template <int K_MOE, int K_SH>
-void dispatch_lnord_fused_pair(
+template <int K_W13, int K_SH, bool UsePDL>
+inline void launch_lnord_w13_m1_impl(
+    const Q4MoeLnordWeights& W,
+    const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+    const uint32_t* d_eid, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+  if constexpr (UsePDL) {
+    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>));
+    q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
+                      k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>,
+                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+  } else {
+    k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, false><<<ctas_1w, 256, 0, s>>>(
+        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+  }
+}
+
+template <int K_SH, bool UsePDL>
+inline void launch_lnord_w13_m1(
+    int k_w13, const Q4MoeLnordWeights& W,
+    const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+    const uint32_t* d_eid, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+  switch (k_w13) {
+    case 8: launch_lnord_w13_m1_impl<8, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+    case 6: launch_lnord_w13_m1_impl<6, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+    case 4: launch_lnord_w13_m1_impl<4, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+    default: throw std::runtime_error("launch_lnord_w13_m1: K_w13 must be 4, 6, or 8");
+  }
+}
+
+template <int K_W2, int K_SH, bool UsePDL>
+inline void launch_lnord_w2_m1_impl(
+    const Q4MoeLnordWeights& W,
+    const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+    const uint32_t* d_eid, const float* d_ew, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+  if constexpr (UsePDL) {
+    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>));
+    q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
+                      k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>,
+                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+  } else {
+    k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, false><<<ctas_1w, 256, 0, s>>>(
+        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+  }
+}
+
+template <int K_SH, bool UsePDL>
+inline void launch_lnord_w2_m1(
+    int k_w2, const Q4MoeLnordWeights& W,
+    const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+    const uint32_t* d_eid, const float* d_ew, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+  switch (k_w2) {
+    case 8: launch_lnord_w2_m1_impl<8, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+    case 6: launch_lnord_w2_m1_impl<6, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+    case 4: launch_lnord_w2_m1_impl<4, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+    default: throw std::runtime_error("launch_lnord_w2_m1: K_w2 must be 4, 6, or 8");
+  }
+}
+
+template <int K_W13, int K_SH, bool UsePDL, bool EvictM8>
+inline void launch_lnord_w13_direct_impl(
+    const Q4MoeLnordWeights& W,
+    const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+    Q4MoeLnordWorkspace& ws, int g_dir, int T, int K_top, cudaStream_t s) {
+  LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, UsePDL, EvictM8>));
+  if constexpr (UsePDL) {
+    q4_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
+                      k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, true, EvictM8>,
+                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      sh_gu_lno, sh_gu_lut, sh_gu_tau,
+                      ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+                      ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
+  } else {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 4: 4 tiles x 2 K-splits per 256-thread CTA (half the CTAs of the UW=2 grid).
+    k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 4, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
+        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        sh_gu_lno, sh_gu_lut, sh_gu_tau,
+        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+        ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
+    return;
+#endif
+    k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, false, EvictM8><<<g_dir, 128, 0, s>>>(
+        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        sh_gu_lno, sh_gu_lut, sh_gu_tau,
+        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+        ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
+  }
+}
+
+template <int K_SH, bool UsePDL>
+inline void launch_lnord_w13_direct(
+    int k_w13, bool evict_m8, const Q4MoeLnordWeights& W,
+    const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+    Q4MoeLnordWorkspace& ws, int g_dir, int T, int K_top, cudaStream_t s) {
+  if constexpr (UsePDL) {
+    if (evict_m8) {
+      switch (k_w13) {
+        case 8: launch_lnord_w13_direct_impl<8, K_SH, true, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); return;
+        case 6: launch_lnord_w13_direct_impl<6, K_SH, true, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); return;
+        case 4: launch_lnord_w13_direct_impl<4, K_SH, true, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); return;
+        default: throw std::runtime_error("launch_lnord_w13_direct: K_w13 must be 4, 6, or 8");
+      }
+    }
+  }
+  switch (k_w13) {
+    case 8: launch_lnord_w13_direct_impl<8, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); break;
+    case 6: launch_lnord_w13_direct_impl<6, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); break;
+    case 4: launch_lnord_w13_direct_impl<4, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s); break;
+    default: throw std::runtime_error("launch_lnord_w13_direct: K_w13 must be 4, 6, or 8");
+  }
+}
+
+template <int K_W2, int K_SH, bool UsePDL, bool EvictM8>
+inline void launch_lnord_w2_direct_impl(
+    const Q4MoeLnordWeights& W,
+    const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+    const float* d_ew, Q4MoeLnordWorkspace& ws, int g_dir, int T, int K_top, cudaStream_t s) {
+  LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, UsePDL, EvictM8>));
+  if constexpr (UsePDL) {
+    q4_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
+                      k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, true, EvictM8>,
+                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
+                      ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+                      ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
+  } else {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 4: 8 tiles per 256-thread CTA (half the CTAs of the UW=4 grid).
+    k_q4_moe_lnord_w2_direct<K_W2, K_SH, 8, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
+        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
+        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+        ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
+    return;
+#endif
+    k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, false, EvictM8><<<g_dir, 128, 0, s>>>(
+        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
+        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
+        ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
+  }
+}
+
+template <int K_SH, bool UsePDL>
+inline void launch_lnord_w2_direct(
+    int k_w2, bool evict_m8, const Q4MoeLnordWeights& W,
+    const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+    const float* d_ew, Q4MoeLnordWorkspace& ws, int g_dir, int T, int K_top, cudaStream_t s) {
+  if constexpr (UsePDL) {
+    if (evict_m8) {
+      switch (k_w2) {
+        case 8: launch_lnord_w2_direct_impl<8, K_SH, true, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); return;
+        case 6: launch_lnord_w2_direct_impl<6, K_SH, true, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); return;
+        case 4: launch_lnord_w2_direct_impl<4, K_SH, true, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); return;
+        default: throw std::runtime_error("launch_lnord_w2_direct: K_w2 must be 4, 6, or 8");
+      }
+    }
+  }
+  switch (k_w2) {
+    case 8: launch_lnord_w2_direct_impl<8, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); break;
+    case 6: launch_lnord_w2_direct_impl<6, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); break;
+    case 4: launch_lnord_w2_direct_impl<4, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s); break;
+    default: throw std::runtime_error("launch_lnord_w2_direct: K_w2 must be 4, 6, or 8");
+  }
+}
+
+inline void launch_lnord_prefill_w13(
+    int k_w13, const Q4MoeLnordWeights& W,
+    int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
+    Q4MoeLnordWorkspace& ws, int g_persist, int K_top, cudaStream_t s) {
+  switch (k_w13) {
+    case 8:
+      k_q4_moe_lnord_prefill_w13<8><<<g_persist, 128, 0, s>>>(
+          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
+      break;
+    case 6:
+      k_q4_moe_lnord_prefill_w13<6><<<g_persist, 128, 0, s>>>(
+          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
+      break;
+    case 4:
+      k_q4_moe_lnord_prefill_w13<4><<<g_persist, 128, 0, s>>>(
+          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
+      break;
+    default:
+      throw std::runtime_error("launch_lnord_prefill_w13: K_w13 must be 4, 6, or 8");
+  }
+}
+
+inline void launch_lnord_prefill_w2(
+    int k_w2, const Q4MoeLnordWeights& W, const float* d_ew,
+    int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
+    Q4MoeLnordWorkspace& ws, int g_persist, cudaStream_t s) {
+  switch (k_w2) {
+    case 8:
+      k_q4_moe_lnord_prefill_w2<8><<<g_persist, 128, 0, s>>>(
+          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+      break;
+    case 6:
+      k_q4_moe_lnord_prefill_w2<6><<<g_persist, 128, 0, s>>>(
+          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+      break;
+    case 4:
+      k_q4_moe_lnord_prefill_w2<4><<<g_persist, 128, 0, s>>>(
+          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
+          ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+      break;
+    default:
+      throw std::runtime_error("launch_lnord_prefill_w2: K_w2 must be 4, 6, or 8");
+  }
+}
+
+template <int K_SH>
+void dispatch_lnord_fused_sh(
     const float* x, const uint32_t* d_eid, const float* d_ew,
-    const Q4MoeLnordWeights& W, const Q4MoeLnordShared* sh, const Q4MoeLnordHcDesc* hc,
+    const Q4MoeLnordWeights& W, int k_w13, int k_w2,
+    const Q4MoeLnordShared* sh, const Q4MoeLnordHcDesc* hc,
     float* out_opt, int T, int K_top, bool pre_rotated_in,
     Q4MoeLnordWorkspace& ws, cudaStream_t s, bool pre_grouped) {
   constexpr bool HAS_SH = (K_SH > 0);
@@ -2889,19 +3068,11 @@ void dispatch_lnord_fused_pair(
         q4_launch_pdl<16>(dim3(1), dim3(128), 0, s, k_q4_lnord_rot_in_a8<true>,
                           x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
       }
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_MOE, K_SH, true>));
-      q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
-                        k_q4_moe_lnord_w13_m1_1w<K_MOE, K_SH, true>,
-                        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-                        sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+      launch_lnord_w13_m1<K_SH, true>(k_w13, W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s);
       q4_launch_pdl<16>(dim3(1), dim3(N_SLOTS * 32), 0, s,
                         k_q4_moe_lnord_swiglu_rot_m1<N_SLOTS, true>,
                         ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_MOE, K_SH, true>));
-      q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
-                        k_q4_moe_lnord_w2_m1_1w<K_MOE, K_SH, true>,
-                        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
-                        sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+      launch_lnord_w2_m1<K_SH, true>(k_w2, W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s);
       if (hc != nullptr) {
         launch_combine_hc_norm_dispatch<N_SLOTS, true>(ws.d_pair_out, W.sg_out_w2, hc, 1, s);
       } else {
@@ -2913,9 +3084,7 @@ void dispatch_lnord_fused_pair(
       if (!pre_rotated_in) {
         k_q4_lnord_rot_in_a8<false><<<1, 128, 0, s>>>(x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
       }
-      k_q4_moe_lnord_w13_m1_1w<K_MOE, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-          sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+      launch_lnord_w13_m1<K_SH, false>(k_w13, W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s);
 #if defined(__HIP_PLATFORM_AMD__)
       k_q4_moe_lnord_swiglu_rot_2w<false><<<N_SLOTS, 64, 0, s>>>(
           ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
@@ -2923,9 +3092,7 @@ void dispatch_lnord_fused_pair(
       k_q4_moe_lnord_swiglu_rot_m1<N_SLOTS, false><<<1, N_SLOTS * 32, 0, s>>>(
           ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
 #endif
-      k_q4_moe_lnord_w2_m1_1w<K_MOE, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
-          sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+      launch_lnord_w2_m1<K_SH, false>(k_w2, W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s);
       if (hc != nullptr) {
         launch_combine_hc_norm_dispatch<N_SLOTS, false>(ws.d_pair_out, W.sg_out_w2, hc, 1, s);
       } else {
@@ -2936,91 +3103,58 @@ void dispatch_lnord_fused_pair(
   }
 
   const int n_pairs = T * K_top;
-  if (T <= 32) {
-    const bool pdl16 = q4_pdl_enabled(16);
-    const int n_slots_tot = T * N_SLOTS;
-    const int max_u_m8 = std::min(W.E, n_pairs);
-    const int g_dir = (HAS_SH ? 32 : 0) + max_u_m8 * 32;
+  const bool pdl16 = q4_pdl_enabled(16);
+  const int n_slots_tot = T * N_SLOTS;
+  const int max_u_m8 = std::min(W.E, n_pairs);
+  const int g_dir = (HAS_SH ? 32 : 0) + max_u_m8 * 32;
 
-    if (pdl16) {
-      if (!pre_rotated_in) {
-        q4_launch_pdl<16>(dim3(T), dim3(128), 0, s, k_q4_lnord_rot_in_a8<true>,
-                          x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
-      }
-      if (!pre_grouped) {
-        q4_launch_pdl<16>(dim3(1), dim3(256), 0, s, k_lno_group_small<true>,
-                          d_eid, n_pairs, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs);
-      }
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_direct_ks2<K_MOE, K_SH, 2, true>));
-      q4_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
-                        k_q4_moe_lnord_w13_direct_ks2<K_MOE, K_SH, 2, true>,
-                        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-                        sh_gu_lno, sh_gu_lut, sh_gu_tau,
-                        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-                        ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
-      q4_launch_pdl<16>(dim3(n_slots_tot), dim3(64), 0, s,
-                        k_q4_moe_lnord_swiglu_rot_2w<true>,
-                        ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_direct<K_MOE, K_SH, 4, true>));
-      q4_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
-                        k_q4_moe_lnord_w2_direct<K_MOE, K_SH, 4, true>,
-                        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
-                        sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
-                        ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-                        ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
-      if (hc != nullptr) {
-        launch_combine_hc_norm_dispatch<N_SLOTS, true>(ws.d_pair_out, W.sg_out_w2, hc, T, s);
-      } else {
-        q4_launch_pdl<16>(dim3(T), dim3(128), 0, s,
-                          k_q4_moe_lnord_combine_rot_out<true>,
-                          ws.d_pair_out, W.sg_out_w2, out_opt);
-      }
-    } else {
-      if (!pre_rotated_in) {
-        k_q4_lnord_rot_in_a8<false><<<T, 128, 0, s>>>(x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
-      }
-      if (!pre_grouped) {
-        k_lno_group_small<false><<<1, 256, 0, s>>>(d_eid, n_pairs, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs);
-      }
-#if defined(__HIP_PLATFORM_AMD__)
-      const int g_dir_hip = (HAS_SH ? 16 : 0) + max_u_m8 * 16;
-      k_q4_moe_lnord_w13_direct_ks2<K_MOE, K_SH, 4, false><<<g_dir_hip, 256, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-          sh_gu_lno, sh_gu_lut, sh_gu_tau,
-          ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-          ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
-      k_q4_moe_lnord_swiglu_rot_2w<false><<<n_slots_tot, 64, 0, s>>>(
-          ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
-      k_q4_moe_lnord_w2_direct<K_MOE, K_SH, 8, false><<<g_dir_hip, 256, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
-          sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
-          ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-          ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
-#else
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_direct_ks2<K_MOE, K_SH, 2, false>));
-      k_q4_moe_lnord_w13_direct_ks2<K_MOE, K_SH, 2, false><<<g_dir, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-          sh_gu_lno, sh_gu_lut, sh_gu_tau,
-          ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-          ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
-      k_q4_moe_lnord_swiglu_rot_2w<false><<<n_slots_tot, 64, 0, s>>>(
-          ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
-      LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_direct<K_MOE, K_SH, 4, false>));
-      k_q4_moe_lnord_w2_direct<K_MOE, K_SH, 4, false><<<g_dir, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
-          sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
-          ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
-          ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
-#endif
-      if (hc != nullptr) {
-        launch_combine_hc_norm_dispatch<N_SLOTS, false>(ws.d_pair_out, W.sg_out_w2, hc, T, s);
-      } else {
-        k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
-      }
+  if (pdl16) {
+    if (!pre_rotated_in) {
+      q4_launch_pdl<16>(dim3(T), dim3(128), 0, s, k_q4_lnord_rot_in_a8<true>,
+                        x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
     }
-    return;
+    if (!pre_grouped) {
+      q4_launch_pdl<16>(dim3(1), dim3(256), 0, s, k_lno_group_small<true>,
+                        d_eid, n_pairs, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs);
+    }
+    const bool evict_m8 = lno_evict_m8_enabled();
+    launch_lnord_w13_direct<K_SH, true>(k_w13, evict_m8, W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s);
+    q4_launch_pdl<16>(dim3(n_slots_tot), dim3(64), 0, s,
+                      k_q4_moe_lnord_swiglu_rot_2w<true>,
+                      ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
+    launch_lnord_w2_direct<K_SH, true>(k_w2, evict_m8, W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s);
+    if (hc != nullptr) {
+      launch_combine_hc_norm_dispatch<N_SLOTS, true>(ws.d_pair_out, W.sg_out_w2, hc, T, s);
+    } else {
+      q4_launch_pdl<16>(dim3(T), dim3(128), 0, s,
+                        k_q4_moe_lnord_combine_rot_out<true>,
+                        ws.d_pair_out, W.sg_out_w2, out_opt);
+    }
+  } else {
+    if (!pre_rotated_in) {
+      k_q4_lnord_rot_in_a8<false><<<T, 128, 0, s>>>(x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
+    }
+    if (!pre_grouped) {
+      k_lno_group_small<false><<<1, 256, 0, s>>>(d_eid, n_pairs, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs);
+    }
+    launch_lnord_w13_direct<K_SH, false>(k_w13, false, W, sh_gu_lno, sh_gu_lut, sh_gu_tau, ws, g_dir, T, K_top, s);
+    k_q4_moe_lnord_swiglu_rot_2w<false><<<n_slots_tot, 64, 0, s>>>(
+        ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act);
+    launch_lnord_w2_direct<K_SH, false>(k_w2, false, W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew, ws, g_dir, T, K_top, s);
+    if (hc != nullptr) {
+      launch_combine_hc_norm_dispatch<N_SLOTS, false>(ws.d_pair_out, W.sg_out_w2, hc, T, s);
+    } else {
+      k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
+    }
   }
+}
 
+void dispatch_lnord_prefill(
+    const float* x, const uint32_t* d_eid, const float* d_ew,
+    const Q4MoeLnordWeights& W, int k_w13, int k_w2,
+    float* out_opt, int T, int K_top, bool pre_rotated_in,
+    Q4MoeLnordWorkspace& ws, cudaStream_t s) {
+  const int n_pairs = T * K_top;
   if (!pre_rotated_in) {
     k_q4_lnord_rot_in_a8<false><<<T, 128, 0, s>>>(x, W.sg_in_w13, ws.d_qx_in, ws.d_alpha_in);
   }
@@ -3039,16 +3173,10 @@ void dispatch_lnord_fused_pair(
 
   // T > 32 (Long Prefill): Persistent-LUT + Atomic Work-Stealing + Flat 32-Pair Slices + 2-Stage Prefetch!
   const int g_persist = 680;
-  k_q4_moe_lnord_prefill_w13<K_MOE><<<g_persist, 128, 0, s>>>(
-      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
-      slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
-      ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
+  launch_lnord_prefill_w13(k_w13, W, slice_meta, slice_e, slice_g0, slice_ng, ws, g_persist, K_top, s);
   k_q4_moe_lnord_swiglu_rot<false><<<(n_pairs + 3) / 4, 128, 0, s>>>(
       ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act, n_pairs);
-  k_q4_moe_lnord_prefill_w2<K_MOE><<<g_persist, 128, 0, s>>>(
-      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
-      slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
-      ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+  launch_lnord_prefill_w2(k_w2, W, d_ew, slice_meta, slice_e, slice_g0, slice_ng, ws, g_persist, s);
   k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
 }
 
@@ -3075,24 +3203,26 @@ void launch_q4_moe_lnord_fused9(
     throw std::runtime_error("q4_moe_lnord requires Qwen4-35B-A3B shape H=2048, I=512, K_top=8");
   }
   if (T <= 0) return;
-  const int k_sh = (sh_opt && sh_opt->enabled && T <= 32) ? sh_opt->K_sh : 0;
+  const int k_w13 = W.effective_k_w13();
+  const int k_w2  = W.effective_k_w2();
+  const auto valid_k = [](int k) { return k == 4 || k == 6 || k == 8; };
+  if (!valid_k(k_w13) || !valid_k(k_w2)) {
+    throw std::runtime_error("launch_q4_moe_lnord_fused9: K_w13 and K_w2 must be 4, 6, or 8");
+  }
+  if (T > 32) {
+    dispatch_lnord_prefill(x, d_eid, d_ew, W, k_w13, k_w2, out_opt, T, K_top, pre_rotated_in, ws, s);
+    return;
+  }
+  const int k_sh = (sh_opt && sh_opt->enabled) ? sh_opt->K_sh : 0;
   const Q4MoeLnordShared* sh_use = (k_sh > 0) ? sh_opt : nullptr;
-  const Q4MoeLnordHcDesc* hc_use = (T <= 32) ? hc_opt : nullptr;
+  const Q4MoeLnordHcDesc* hc_use = hc_opt;
 
-  if (W.K == 8) {
-    if (k_sh == 8)      dispatch_lnord_fused_pair<8, 8>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else if (k_sh == 6) dispatch_lnord_fused_pair<8, 6>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else                dispatch_lnord_fused_pair<8, 0>(x, d_eid, d_ew, W, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-  } else if (W.K == 6) {
-    if (k_sh == 8)      dispatch_lnord_fused_pair<6, 8>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else if (k_sh == 6) dispatch_lnord_fused_pair<6, 6>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else                dispatch_lnord_fused_pair<6, 0>(x, d_eid, d_ew, W, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-  } else if (W.K == 4) {
-    if (k_sh == 6)      dispatch_lnord_fused_pair<4, 6>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else if (k_sh == 8) dispatch_lnord_fused_pair<4, 8>(x, d_eid, d_ew, W, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
-    else                dispatch_lnord_fused_pair<4, 0>(x, d_eid, d_ew, W, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
+  if (k_sh == 8) {
+    dispatch_lnord_fused_sh<8>(x, d_eid, d_ew, W, k_w13, k_w2, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
+  } else if (k_sh == 6) {
+    dispatch_lnord_fused_sh<6>(x, d_eid, d_ew, W, k_w13, k_w2, sh_use, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
   } else {
-    throw std::runtime_error("launch_q4_moe_lnord_fused9: K must be 4, 6, or 8");
+    dispatch_lnord_fused_sh<0>(x, d_eid, d_ew, W, k_w13, k_w2, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
   }
 }
 

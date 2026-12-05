@@ -12,7 +12,8 @@ Each supported `asm volatile(...)` statement becomes
 so CUDA builds see the original text.  A `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800` guard whose body is an
 mma.sync statement is widened with `|| defined(__HIP_PLATFORM_AMD__)` (its #else branch is a no-op).  Supported:
 mma.sync m16n8k16 f16/bf16 -> f32, m16n8k32 s8 -> s32 and m16n8k8 tf32 (with cvt.rna.tf32) (yskn_hip helpers, src/hip/rdna4/rdna4_helpers.cuh),
-ld.global.{cs,ca,cg,nc,L1::no_allocate...}, ld.acquire.gpu, st.global.cs, st.release.gpu, fence.acq_rel.gpu.
+ld.global.{cs,ca,cg,nc,L1::no_allocate...}, ld.acquire.gpu, st.global.cs, st.{release,relaxed}.gpu,
+atom.{acq_rel,acquire,release,relaxed}.gpu.global.add, fence.acq_rel.gpu.
 Statements under >= 900 / >= 1200 guards (PDL, FP4 tensor cores, cvt) are left alone: HIP takes their #else.
 Run from the repository root; idempotent (statements that already have a HIP branch are skipped)."""
 import io, re, sys
@@ -97,12 +98,23 @@ def hip_for(templ, outs, ins):
             return ("{ const %s* _q = reinterpret_cast<const %s*>(%s); %s }"
                     % (sc, sc, addr, " ".join("%s = %s;" % (o, ld % ("_q + %d" % i)) for i, o in enumerate(outs))))
         return "%s = %s;" % (outs[0], ld % ("reinterpret_cast<const %s*>(%s)" % (sc, addr)))
-    m = re.match(r"st\.(release\.gpu\.)?global\.(cs\.)?(u32|s32|f32)\s", t + " ")
+    m = re.match(r"atom\.(acq_rel|acquire|release|relaxed)\.gpu\.global\.add\.(u32|s32)\s+%0,\s*\[%1\],\s*([^;\s]+);?$", t)
+    if m:
+        order = {"acq_rel": "__ATOMIC_ACQ_REL", "acquire": "__ATOMIC_ACQUIRE",
+                 "release": "__ATOMIC_RELEASE", "relaxed": "__ATOMIC_RELAXED"}[m.group(1)]
+        sc = SCALAR[m.group(2)]
+        val = ins[1] if m.group(3) == "%2" else m.group(3)
+        return ("%s = __hip_atomic_fetch_add(reinterpret_cast<%s*>(%s), (%s)(%s), %s, __HIP_MEMORY_SCOPE_AGENT);"
+                % (outs[0], sc, ins[0], sc, val, order))
+    m = re.match(r"st\.(release\.gpu\.|relaxed\.gpu\.)?global\.(cs\.)?(u32|s32|f32)\s+\[%0\],\s*([^;\s]+);?$", t)
     if m:
         sc = SCALAR[m.group(3)]
         p = "reinterpret_cast<%s*>(%s)" % (sc, ins[0])
-        if m.group(1): return "__hip_atomic_store(%s, (%s)(%s), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);" % (p, sc, ins[1])
-        return "__builtin_nontemporal_store((%s)(%s), %s);" % (sc, ins[1], p)
+        v = m.group(4)
+        v = ins[int(v[1:])] if v.startswith("%") else v
+        if m.group(1) == "release.gpu.": return "__hip_atomic_store(%s, (%s)(%s), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);" % (p, sc, v)
+        if m.group(1) == "relaxed.gpu.": return "__hip_atomic_store(%s, (%s)(%s), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);" % (p, sc, v)
+        return "__builtin_nontemporal_store((%s)(%s), %s);" % (sc, v, p)
     return None
 
 GUARD800 = "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800"
@@ -146,7 +158,7 @@ def patch(path):
         prev = s[:line_start].rstrip("\n").split("\n")
         # guards: the nearest preprocessor line above
         guard = next((l.strip() for l in reversed(prev[-12:]) if l.strip().startswith("#")), "")
-        if guard.startswith("#if defined(__HIP_PLATFORM_AMD__)") or guard.startswith("#else"):
+        if guard.startswith(("#if defined(__HIP_PLATFORM_AMD__)", "#else", "#elif")):
             continue   # already patched / inside an #else
         if ">= 900" in guard or ">= 1200" in guard or ">= 890" in guard:
             continue
