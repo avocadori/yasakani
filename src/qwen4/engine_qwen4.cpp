@@ -1010,7 +1010,7 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
 }
 
 void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
-                             bool lnord_pre_rotated) {
+                             bool lnord_pre_rotated, bool q8_prepped) {
   if (is_lnord_dtype(w.dtype)) {
     if (T <= 8 && (w.lnord_k == 6 || w.lnord_k == 8)) {
       const bool pdl_lno = use_pdl || ((q4_get_pdl_mask() & 8) != 0);
@@ -1044,7 +1044,9 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
     return;
   }
   if (T <= 8 && w.dtype == DT_Q8_32) {
-    ck(q4_dense_quant_q8(x, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, w.cols, use_pdl, st_), "quant_q8");
+    if (!q8_prepped) {
+      ck(q4_dense_quant_q8(x, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, w.cols, use_pdl, st_), "quant_q8");
+    }
     ck(q4_dense_gemv_q8(as_q8_view(w), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, y, T, use_pdl, st_), "gemv_q8");
     return;
   }
@@ -1062,7 +1064,8 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
 
 void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                              const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
-                             float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl) {
+                             float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
+                             bool quant_x_q8) {
   const uint16_t* w_inj_u16 = (inj_opt && inj_opt->dtype == DT_BF16)
                                   ? static_cast<const uint16_t*>(inj_opt->data)
                                   : nullptr;
@@ -1075,7 +1078,14 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
     }
     launch_q4_hc_down_inj_act(down, inj_opt, Hn, Hn_h, Hn_qx, Hn_xsc,
                               d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, inj_out, 1, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+    launch_q4_hc_up_mix_mean(up, Hn, d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, x_out, x_h_out, 1, st_,
+                             quant_x_q8 ? dt_ws_.d_qx_tmp : nullptr,
+                             quant_x_q8 ? dt_ws_.d_xsc_tmp : nullptr);
+#else
+    (void)quant_x_q8;
     launch_q4_hc_up_mix_mean(up, Hn, d_hc_lo_, hc_is_nvfp4_ ? d_hc_lo_h_ : nullptr, x_out, x_h_out, 1, st_);
+#endif
     return;
   }
   // T == 2..8: High-occupancy 260-CTA Down + 512-CTA Up 8x weight-reuse PDL HC_pre!
@@ -1213,11 +1223,19 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
 
   if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_EMB_PLE, st_);
   if (!ple_is_mmap_) {
-    ck(cudaEventRecord(ev_ple_start_, st_), "rec ple_start");
-    ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "wait ple_start");
-    launch_q4_ple_hash_gather(ple_meta_, d_ids_, d_ple_ctx2_, d_ple_emb_, d_ple_emb_h_, T, st_ple_,
-                              /*update_ctx2=*/!verify_m8);
-    ck(cudaEventRecord(ev_ple_done_, st_ple_), "rec ple_done");
+#if defined(__HIP_PLATFORM_AMD__)
+    if (T == 1) {
+      launch_q4_ple_hash_gather(ple_meta_, d_ids_, d_ple_ctx2_, d_ple_emb_, d_ple_emb_h_, T, st_,
+                                /*update_ctx2=*/!verify_m8);
+    } else
+#endif
+    {
+      ck(cudaEventRecord(ev_ple_start_, st_), "rec ple_start");
+      ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "wait ple_start");
+      launch_q4_ple_hash_gather(ple_meta_, d_ids_, d_ple_ctx2_, d_ple_emb_, d_ple_emb_h_, T, st_ple_,
+                                /*update_ctx2=*/!verify_m8);
+      ck(cudaEventRecord(ev_ple_done_, st_ple_), "rec ple_done");
+    }
   }
 
   launch_q4_embed_broadcast(embed_, d_ids_, d_H_, T, st_);
@@ -1241,7 +1259,11 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
 
     if (lw.has_ple) {
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_EMB_PLE, st_);
-      if (!ple_is_mmap_) {
+      if (!ple_is_mmap_
+#if defined(__HIP_PLATFORM_AMD__)
+          && T != 1
+#endif
+      ) {
         ck(cudaStreamWaitEvent(st_, ev_ple_done_, 0), "wait ple_done");
       }
       const bool ple_reuse =
@@ -1260,9 +1282,18 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
 
     // 1. Attention HC Pre-Mix (Zero-SMEM PDL @ M=1; 260/512-CTA 8x PDL @ M=8; BF16-TC GEMM @ T>=16!)
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_HC_PRE, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool attn_hc_q8_pre =
+        (T == 1 && lw.attn_hc_down.dtype == DT_Q8_32 && lw.attn_hc_up.dtype == DT_Q8_32 &&
+         ((!lw.is_qsa && lw.gdn_qkvz.dtype == DT_Q8_32 && lw.gdn_qkvz.cols == H_) ||
+          (lw.is_qsa && (lw.qsa_split_qkv ? (lw.qsa_qkv.dtype == DT_Q8_32 && lw.qsa_qkv.cols == H_)
+                                          : (lw.qsa_qkv_idx.dtype == DT_Q8_32 && lw.qsa_qkv_idx.cols == H_)))));
+#else
+    const bool attn_hc_q8_pre = false;
+#endif
     run_hc_pre(lw.attn_hc_down, &lw.attn_hc_inj, lw.attn_hc_up,
                d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_,
-               d_x_, d_x_h_, d_hc_inj_, T, use_pdl_hc);
+               d_x_, d_x_h_, d_hc_inj_, T, use_pdl_hc, attn_hc_q8_pre);
     if (pf_prof) g_pf_prof.mark_b(st_);
 
     // DFlash2 Tap Mode 4 (Official SGLang default, 2.1-2.5x accept!): next-layer attn_hc_mix (d_x_ at i-1 in target_layer_ids)
@@ -1293,7 +1324,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
         launch_q4_lnord_rot_out_gdn_ab(d_qkvz_, lw.gdn_qkvz.sg_out,
                                        static_cast<const uint16_t*>(lw.gdn_ab.data), d_x_, d_ab_, T, st_);
       } else {
-        run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin);
+        run_linear(lw.gdn_qkvz, d_x_, d_x_h_, d_qkvz_, T, use_pdl_lin, false, attn_hc_q8_pre);
         launch_q4_linear(lw.gdn_ab, d_x_, d_x_h_, d_ab_, T, st_);
       }
       if (pf_prof) g_pf_prof.mark_b(st_);
@@ -1362,11 +1393,12 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
             lw.qsa_qkv.sg_in == lw.qsa_idx_qk.sg_in &&
             ((lw.qsa_qkv.lnord_k == 6 || lw.qsa_qkv.lnord_k == 8) ==
              (lw.qsa_idx_qk.lnord_k == 6 || lw.qsa_idx_qk.lnord_k == 8));
-        run_linear(lw.qsa_qkv, d_x_, d_x_h_, d_qsa_qkv_tmp_, T, use_pdl_lin, false);
-        run_linear(lw.qsa_idx_qk, d_x_, d_x_h_, d_qsa_idx_tmp_, T, use_pdl_lin, qsa_reuse);
+        run_linear(lw.qsa_qkv, d_x_, d_x_h_, d_qsa_qkv_tmp_, T, use_pdl_lin, false, attn_hc_q8_pre);
+        run_linear(lw.qsa_idx_qk, d_x_, d_x_h_, d_qsa_idx_tmp_, T, use_pdl_lin, qsa_reuse,
+                   attn_hc_q8_pre && lw.qsa_idx_qk.cols == H_);
         launch_q4_qsa_concat_qkv_idx(d_qsa_qkv_tmp_, d_qsa_idx_tmp_, d_qsa_in_, T, st_);
       } else {
-        run_linear(lw.qsa_qkv_idx, d_x_, d_x_h_, d_qsa_in_, T, use_pdl_lin, false);
+        run_linear(lw.qsa_qkv_idx, d_x_, d_x_h_, d_qsa_in_, T, use_pdl_lin, false, attn_hc_q8_pre);
       }
       if (pf_prof) g_pf_prof.mark_b(st_);
       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_PREP, st_);
@@ -1402,9 +1434,16 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
 
     // 4. MLP HC Pre-Mix
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_HC_PRE, st_);
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool mlp_hc_q8_pre =
+        (T == 1 && lw.mlp_hc_down.dtype == DT_Q8_32 && lw.mlp_hc_up.dtype == DT_Q8_32 &&
+         lw.sh_gu.dtype == DT_Q8_32 && lw.sh_gu.cols == H_);
+#else
+    const bool mlp_hc_q8_pre = false;
+#endif
     run_hc_pre(lw.mlp_hc_down, &lw.mlp_hc_inj, lw.mlp_hc_up,
                d_Hn_, d_Hn_h_, d_Hn_qx_, d_Hn_xsc_,
-               d_x_, d_x_h_, d_hc_inj_, T, use_pdl_hc);
+               d_x_, d_x_h_, d_hc_inj_, T, use_pdl_hc, mlp_hc_q8_pre);
     if (pf_prof) g_pf_prof.mark_b(st_);
 
     if (dflash_ && dflash_tap_mode_ == 3 && dflash_->is_tap_layer(i)) {
@@ -1440,7 +1479,11 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
                                pre_grp ? moe_lnord_ws_.d_gpairs : nullptr);
     if (pf_prof) g_pf_prof.mark_b(st_);
     const bool overlap_sh_q8 =
-        (lw.moe_is_lnord && T <= 8 && i >= ple_layer_idx_ &&
+        (lw.moe_is_lnord &&
+#if defined(__HIP_PLATFORM_AMD__)
+         T >= 2 &&
+#endif
+         T <= 8 && i >= ple_layer_idx_ &&
          lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
     if (overlap_sh_q8) {
       // Overlap p1_max32 Q8_32 shared expert on idle st_ple_ concurrently with W13 + swiglu + W2 (router stays uncontested!).
@@ -1503,7 +1546,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
             lw.sh_down.sg_in != nullptr;
         if (T <= 8 && !fuse_lnord_sh && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
           if (!overlap_sh_q8) {
-            run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin);
+            run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin, false, mlp_hc_q8_pre);
             launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
             if (T == 1) {
               ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_), "sh_down_q8_m1");

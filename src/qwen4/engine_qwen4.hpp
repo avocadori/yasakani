@@ -150,10 +150,11 @@ class EngineQwen4 {
   Q4Weight upload_linear(const Yqk4Container& c, const std::string& name, bool has_rot_out = false);
 
   void run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
-                  bool lnord_pre_rotated = false);
+                  bool lnord_pre_rotated = false, bool q8_prepped = false);
   void run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
-                  float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl);
+                  float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
+                  bool quant_x_q8 = false);
   void run_out_hc_combine(const Q4Weight& w_out, const float* act_f32, const __half* act_h,
                           const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false);
   void forward_tokens(int T, bool need_logits, std::vector<LayerChecksum>* out_chk,
