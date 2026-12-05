@@ -24,6 +24,9 @@
   reads images (``"vision"``); image tokens count as prompt tokens in ``usage``.
   Not supported (answered with 400): the old ``functions`` / ``function_call`` fields,
   ``n`` > 1, ``logprobs``.
+* HIP port: ``POST /v1/messages`` and ``POST /v1/messages/count_tokens`` speak the Messages API of Anthropic (Claude Code, the
+  Anthropic SDKs): yasakani/messages_api.py.  The key may come as ``x-api-key`` there.  ``GET /monitor`` is a live speed page
+  (yasakani/monitor.py, no key, counts and times only).
 """
 from __future__ import annotations
 
@@ -48,6 +51,7 @@ from . import grammar
 from ._native import YasakaniError
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
+from .messages_api import MessagesWire, error_json, to_chat_body
 
 MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
@@ -270,6 +274,8 @@ class ApiState:
         self.version = ""
         self.sched = None                                   # serve --parallel N (N >= 2): the scheduler (yasakani.sched); None: gen_lock
         self.image_lock = threading.Lock()                  # with the scheduler: images are read and encoded one request at a time
+        from .monitor import Monitor
+        self.monitor = Monitor()                            # HIP port: GET /monitor (live speed page), counts and times only
         self.metrics = ServerMetrics()
         self.prefix_cache = PrefixCacheIndex(getattr(cfg, "prefix_cache_mb", DEFAULT_PREFIX_CACHE_MB))
 
@@ -544,6 +550,8 @@ def make_handler(state: ApiState):
             self.wfile.write(b)
 
         def _error(self, code, message, kind="invalid_request_error", close=False, err_code=None, headers=None):
+            if getattr(self, "_anth", False):                  # a request of the Messages API: its layout of an error
+                return self._json(code, error_json(code, message), close, headers)
             self._json(code, dict(error=dict(message=message, type=kind, code=err_code or code)), close, headers)
 
         def _client_gone(self) -> bool:
@@ -658,7 +666,8 @@ def make_handler(state: ApiState):
             if not cfg.api_key:
                 return False
             auth = self.headers.get("Authorization") or ""
-            ok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode(), str(cfg.api_key).encode())
+            key = auth[7:] if auth.startswith("Bearer ") else (self.headers.get("x-api-key") or "")
+            ok = bool(key) and hmac.compare_digest(key.encode(), str(cfg.api_key).encode())
             if not ok:
                 close = not self._drain()
                 self._error(401, "invalid or missing API key", "authentication_error", close=close)
@@ -666,6 +675,7 @@ def make_handler(state: ApiState):
 
         # ---- routes -----------------------------------------------------------------------------------------------------------
         def do_GET(self):
+            self._anth = False
             why = self._refused(False)
             if why:
                 return self._error(403, "forbidden: " + why, "forbidden")
@@ -694,6 +704,25 @@ def make_handler(state: ApiState):
                             if st["error"]:
                                 body["error"] = st["error"]
                 return self._json(code, body)
+            if path in ("/monitor", "/monitor/"):                  # HIP port: the live speed page; like /health it needs no key
+                from .monitor import PAGE                          # (it shows counts and times, never prompts or answers)
+                if path.endswith("/"):
+                    self.send_response(301); self.send_header("Location", "/monitor"); self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                b = PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                self.wfile.write(b)
+                return None
+            if path == "/monitor/stats":
+                snap = state.monitor.snapshot()
+                snap.update(model=cfg.model_id, version=state.version, loaded=state.runner is not None,
+                            max_context=state.runner.engine.max_ctx if state.runner else 0)
+                return self._json(200, snap, headers={"Cache-Control": "no-store"})
             if self._unauthorized():
                 return
             if path == "/metrics":
@@ -706,12 +735,14 @@ def make_handler(state: ApiState):
             return self._error(404, "not found", "not_found")
 
         def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            self._anth = path in ("/v1/messages", "/v1/messages/count_tokens")
             why = self._refused(True)
             if why:
                 return self._error(403, "forbidden: " + why, "forbidden", close=not self._drain())
             if self._unauthorized():
                 return
-            if self.path.split("?", 1)[0] != "/v1/chat/completions":
+            if path != "/v1/chat/completions" and not self._anth:
                 return self._error(404, "not found", "not_found", close=not self._drain())
             runner = state.runner
             if runner is None:
@@ -731,33 +762,70 @@ def make_handler(state: ApiState):
                     body = json.loads(raw_body or b"{}")
                     if not cfg.sampling_defaults and getattr(runner, "sampling_defaults", None):
                         cfg.sampling_defaults = dict(runner.sampling_defaults)
-                    params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
+                    images = getattr(runner, "vision", None) is not None
+                    api_model = None
+                    if self._anth:
+                        api_model = body.get("model") if isinstance(body, dict) and isinstance(body.get("model"), str) else None
+                        api_model = api_model or cfg.model_id
+                        body = to_chat_body(body, images, cfg.default_thinking_budget)
+                    params = parse_chat_request(body, cfg, images=images)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     return self._error(400, "the request body is not valid JSON")
                 except RequestError as ex:
                     return self._error(400, str(ex))
-                errored = not self._chat(runner, body, params)
+                if path.endswith("/count_tokens"):
+                    errored = not self._count_tokens(runner, params)
+                else:
+                    errored = not self._chat(runner, body, params, api_model)
             finally:
                 state.metrics.on_request_end(errored=errored)
 
-        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
+        def _count_tokens(self, runner: ChatRunner, params: ChatParams) -> bool:
+            """The length of the prompt the request would be read as (images are encoded for it: one request at a time)."""
+            try:
+                if has_images(params):
+                    with (state.image_lock if state.sched is not None else state.gen_lock):
+                        prepared = runner.prepare(params)
+                else:
+                    prepared = runner.prepare(params)
+            except RequestError as ex:
+                self._error(400, str(ex))
+                return False
+            except Exception as ex:                              # noqa: BLE001
+                self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+                return False
+            self._json(200, dict(input_tokens=len(prepared[0])))
+            return True
+
+        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams, api_model=None) -> bool:
             if state.sched is not None:
-                return self._chat_parallel(runner, body, params)
+                return self._chat_parallel(runner, body, params, api_model)
             # One request at a time.  With image input, prepare_checked also reads and encodes the images on the CPU, inside this
             # lock: while an image is encoded (about 15 s at the default limit of 1,024 image tokens on a 16-core CPU) no other
             # request is served and nothing is sent to this client yet.
-            with state.gen_lock:
-                try:
-                    prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
-                except RequestError as ex:
-                    self._error(400, str(ex), err_code=getattr(ex, "code", None))
-                    return False
-                except Exception as ex:                          # noqa: BLE001 - e.g. the image encoder failed: answer, do not drop
-                    self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
-                    return False
-                return self._reply(runner, body, params, prepared)
+            state.monitor.wait(1)                                # shown as "queued" while another request is generated
+            waiting = [True]
 
-        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
+            def got():
+                if waiting[0]:
+                    waiting[0] = False
+                    state.monitor.wait(-1)
+            try:
+                with state.gen_lock:
+                    got()
+                    try:
+                        prepared = runner.prepare_checked(params)    # before any header: a request that cannot be served gets a plain 400
+                    except RequestError as ex:
+                        self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                        return False
+                    except Exception as ex:                      # noqa: BLE001 - e.g. the image encoder failed: answer, do not drop
+                        self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+                        return False
+                    return self._reply(runner, body, params, prepared, api_model=api_model)
+            finally:
+                got()
+
+        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams, api_model=None) -> bool:
             """--parallel N: the scheduler generates; the template, the tokens and the length check are made here, outside any lock
             (only the images are read and encoded one request at a time).  A request that waits or runs without a stream is cancelled
             when its client goes away (the socket is looked at once a second)."""
@@ -773,15 +841,22 @@ def make_handler(state: ApiState):
             except Exception as ex:                              # noqa: BLE001
                 self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
                 return False
-            return self._reply(runner, body, params, prepared, sched=state.sched)
+            return self._reply(runner, body, params, prepared, sched=state.sched, api_model=api_model)
 
-        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None) -> bool:
+        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None, api_model=None) -> bool:
             """Generate and answer.  ``sched`` (several requests at once): a stream's headers go out with its first piece of text (or
             at its end), so that a request that cannot be queued still gets a plain error status (503 when the queue is full)."""
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
             started = [False]
+            n_prompt = len(prepared[0]) if prepared is not None else 0
+            wire = MessagesWire(api_model, n_prompt) if api_model else None   # the Messages API: its events, its message
+
+            def put(b):
+                if b:
+                    self.wfile.write(b)
+                    self.wfile.flush()
 
             def chunk(delta=None, finish=None, usage=None, timings=None):
                 o = dict(id=cid, object="chat.completion.chunk", created=created, model=cfg.model_id,
@@ -801,8 +876,17 @@ def make_handler(state: ApiState):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    chunk(delta=dict(role="assistant"))
+                    if wire is not None:
+                        put(wire.start())
+                    else:
+                        chunk(delta=dict(role="assistant"))
 
+            mon = state.monitor
+            try:
+                mon.set_counter(lambda text: len(runner.fmt.encode(text)))
+                mid = mon.begin(n_prompt)
+            except Exception:                                    # noqa: BLE001 - the monitor never stops a request
+                mid = mon.begin(0)
             eng = None
             closed = [False]
             if sched is not None:
@@ -826,7 +910,10 @@ def make_handler(state: ApiState):
 
                     def emit(kind, item):
                         start()
-                        if kind == "tool_call":
+                        mon.piece(mid, item if kind != "tool_call" else json.dumps(item, ensure_ascii=False))
+                        if wire is not None:
+                            put(wire.emit(kind, item))
+                        elif kind == "tool_call":
                             chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
                             n_calls[0] += 1
                         else:
@@ -840,6 +927,7 @@ def make_handler(state: ApiState):
                     else:
                         u = runner.run(params, emit, prepared, eng=eng)
                     generated(u)
+                    mon.end(mid, u, timings_json(u))
                     if prepared is not None:
                         state.prefix_cache.record(prepared[0])
                     state.metrics.record_usage(u)
@@ -847,13 +935,16 @@ def make_handler(state: ApiState):
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
                     # else the chunk with the finish reason
                     stream_opts = body.get("stream_options")
-                    if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                    if wire is not None:
+                        put(wire.end(u))
+                    elif isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
                         chunk(delta={}, finish=u.finish)
                         chunk(usage=usage_json(u), timings=timings_json(u))
                     else:
                         chunk(delta={}, finish=u.finish, timings=timings_json(u))
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                    if wire is None:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                     self.close_connection = True
                     return True
                 else:
@@ -861,6 +952,9 @@ def make_handler(state: ApiState):
 
                     def collect(kind, item):
                         parts[kind].append(item)
+                        if wire is not None:
+                            wire.emit(kind, item)
+                        mon.piece(mid, item if kind != "tool_call" else json.dumps(item, ensure_ascii=False))
                     if eng is None:
                         if getattr(runner, "supports_cancel_cb", False):
                             u = runner.run(params, collect, prepared, cancel_cb=self._client_gone)
@@ -869,9 +963,13 @@ def make_handler(state: ApiState):
                     else:
                         u = runner.run(params, collect, prepared, eng=eng)
                     generated(u)
+                    mon.end(mid, u, timings_json(u))
                     if prepared is not None:
                         state.prefix_cache.record(prepared[0])
                     state.metrics.record_usage(u)
+                    if wire is not None:
+                        self._json(200, wire.message(u))
+                        return True
                     msg = dict(role="assistant", content="".join(parts["content"]))
                     if parts["reasoning"]:
                         msg["reasoning_content"] = "".join(parts["reasoning"])
@@ -905,7 +1003,10 @@ def make_handler(state: ApiState):
                 code = 400 if isinstance(ex, RequestError) else (503 if full else 500)
                 msg = str(ex)[:500] or type(ex).__name__
                 try:
-                    if stream and started[0]:
+                    if stream and started[0] and wire is not None:
+                        put(wire.error(code, msg))
+                        self.close_connection = True
+                    elif stream and started[0]:
                         self.wfile.write(b"data: " + json.dumps(dict(error=dict(message=msg, type="server_error", code=code))).encode() + b"\n\n")
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
@@ -918,6 +1019,7 @@ def make_handler(state: ApiState):
                     self.close_connection = True
                 return False
             finally:
+                mon.end(mid, error="stopped")                      # no-op when the request ended normally (already recorded)
                 if eng is not None and not closed[0]:              # an error: nothing kept
                     closed[0] = True
                     eng.close()
