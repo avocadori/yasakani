@@ -1,35 +1,43 @@
 # YASAKANI Qwen4-35B-A3B on AMD Radeon AI PRO R9700 (RDNA 4)
 
-This branch is a fork of [YASAKANI](https://github.com/yasakani-dev/yasakani) 0.6.5 (Apache License 2.0) that runs the
+This branch is a fork of [YASAKANI](https://github.com/yasakani-dev/yasakani) 0.7.1 (Apache License 2.0) that runs the
 Qwen4-35B-A3B engine on an AMD Radeon AI PRO R9700 (RDNA 4, gfx1201, 32 GB) with HIP/ROCm.
 
-- The CUDA engine of Qwen4-35B-A3B is ported to HIP (`-DYSKN_HIP=ON -DYSKN_WITH_QWEN4=ON`).
-- The kernels were then tuned for RDNA 4 (WMMA int8/FP16/BF16, larger prefill chunks, fused decode kernels) by an
-  automated change, build and score loop, which kept a change only when the quality checks below passed.
-- `yasakani serve` also answers the Anthropic Messages API (`POST /v1/messages`, `/v1/messages/count_tokens`; the key can
-  come as `x-api-key`) next to the OpenAI-compatible API, and has a live speed page at `GET /monitor`.
+- Upstream 0.7.1 builds the Qwen4 engine for HIP (`-DYSKN_HIP=ON -DYSKN_WITH_QWEN4=ON`) with the RDNA 4 WMMA path of
+  [#58](https://github.com/yasakani-dev/yasakani/pull/58). This branch adds the RDNA 4 tuning of
+  [#72](https://github.com/yasakani-dev/yasakani/pull/72): FP8 WMMA prefill, a 2-bit screened LM head with exact
+  rescoring, 16-row verify windows with prompt copies, gfx12 DPP shuffles and fused decode kernels. The changes were made
+  by an automated change, build and score loop, which kept a change only when the quality checks below passed.
+- Several ideas come from the TensorFold R9700 patches (Apache-2.0,
+  [jayleaton/qwen4-35b-a3b-tensorfold](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold)); they are credited in the code.
+- `yasakani serve` answers the Anthropic Messages API (`POST /v1/messages`) next to the OpenAI-compatible API (upstream).
 
 Tested on one machine only: Radeon AI PRO R9700 32 GB, Ubuntu 26.04, Linux 7.0, ROCm 7 (see "Build").
 NVIDIA users should use the upstream release; the CUDA build of these kernels has not been re-tested.
 
 ## Speed (R9700, measured by the scoring script of the tuning loop)
 
-| | upstream port before tuning | this branch |
-|---|---|---|
-| prefill 8K tokens | 435 tok/s | 4,694 tok/s |
-| prefill 32K / 64K / 128K | 390 / - / - | 4,587 / 4,498 / 4,347 tok/s |
-| decode, with the DFlash2 drafter | did not run (hang) | 200 tok/s |
-| decode, no drafter | 53 tok/s | 137 tok/s |
-| decode after an 8K / 128K-token context | - | 128 / 118 tok/s |
+| tok/s | upstream 0.7.1 | this branch |
+|---|---:|---:|
+| prefill 8K / 32K tokens | 4,319 / 4,215 | 8,803 / 8,564 |
+| prefill 64K / 128K tokens | 4,139 / 4,009 | 8,299 / 7,873 |
+| decode with the DFlash2 drafter, general text | 186.7 | 228.1 |
+| decode, no drafter | 130.9 | 156.6 |
+| decode after an 8K / 128K-token context | 122.2 / 113.1 | 148.7 / 140.5 |
+| decode, writing code (drafter on) | - | 298.2 |
+| decode, editing a 140-line file (drafter + prompt copies) | - | 547.2 |
 
-A follow-up turn of an 81K-token conversation is answered from the prefix cache (0.1 s to the first answer in our test).
+The upstream column has the drafter forced on (`YASAKANI_DRAFT=on`); with the default `--draft auto` upstream 0.7.1 turns
+it off after the first turn on the R9700. `tools/hip/r9700_env.sh` sets `YASAKANI_DRAFT=on`.
 
 ## Quality checks every kept change passed
 
 - Next-token probabilities, teacher-forced along five fixed texts (English, Japanese, Python, a Japanese chat, an 8K-token
-  text), stay within a mean KL of 0.03 of the starting build, and the top-1 token agrees where the choice is clear.
+  text), stay within a mean KL of 0.03 of the reference build, and the top-1 token agrees where the choice is clear.
+  This branch: KL 0.017 (decode) / 0.025 (prefill) on the short texts, 0.022 / 0.017 on the long one; upstream 0.7.1
+  reads 0.017 / 0.026 and 0.011 / 0.013. The prefill path uses FP8, which is where the long-text numbers moved.
 - Greedy decode equals token-by-token prefill; prefill logits are bit-identical across runs.
-- 30 Japanese questions: foreign words mixed into Japanese sentences may not exceed 12 (the starting build has 8).
+- 30 Japanese questions: foreign words mixed into Japanese sentences may not exceed 12 (this branch: 10, upstream 0.7.1: 11).
   Qwen4 itself sometimes puts an English word into a Japanese sentence; this branch does not fix that.
 
 ## Build
@@ -75,11 +83,9 @@ The server answers one request at a time (`--parallel` is not supported for Qwen
 ## Known limits
 
 - Tested only on the R9700. Other RDNA 4 cards (gfx1201) may work; RDNA 3 and older will not run these kernels.
-- Prefill longer than 16K tokens allocates an extra scratch buffer (about 270 MB at 128K); without free VRAM it falls
-  back to the slower path.
 - One request at a time.
 
 ## License
 
 Apache License 2.0, like upstream (see `LICENSE`). The files this branch changes are listed by
-`git diff v0.6.5 r9700-qwen4 --stat`; the HIP port and the RDNA 4 kernels are marked with `__HIP_PLATFORM_AMD__`.
+`git diff v0.7.1 r9700-qwen4-071 --stat`; the RDNA 4 paths are marked with `YSKN_HIP_RDNA4`.

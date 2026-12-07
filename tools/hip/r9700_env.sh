@@ -8,4 +8,6 @@ export PYTHONPATH=$_root/python${PYTHONPATH:+:$PYTHONPATH}
 export YASAKANI_NVIDIA_SMI=$_root/tools/hip/nvidia-smi-shim
 [ -n "${2:-}" ] && export YASAKANI_MODEL_DIR=$(cd "$2" && pwd)
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+# 0.7.1's --draft auto turns DFlash2 off after the first turn on the R9700 although it is faster; keep it on.
+export YASAKANI_DRAFT=${YASAKANI_DRAFT:-on}
 unset _root
